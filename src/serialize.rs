@@ -22,20 +22,28 @@ pub(crate) fn editor_source_options() -> MarkdownSourceOptions {
     }
 }
 
-/// Serialize the document. With [`SourceFidelity::PreserveUnedited`], an
-/// unedited block is copied from the source it was loaded from, so only
-/// blocks an edit touched go through the canonical writer. Gaps between
-/// blocks, including blank lines and trailing whitespace, stay verbatim.
 pub(crate) fn serialize(doc: &EditorDocument) -> String {
-    let Some(origin) = &doc.origin else {
-        return block(doc, doc.root);
-    };
+    serialize_with_layout(doc).0
+}
+
+/// Serialize the document and return the output byte range of every top-level
+/// block. An unedited block is copied from the source it was loaded from, so
+/// only blocks an edit touched go through the canonical writer. Gaps between
+/// blocks, including blank lines and trailing whitespace, stay verbatim.
+pub(crate) fn serialize_with_layout(
+    doc: &EditorDocument,
+) -> (String, Vec<(BlockId, std::ops::Range<usize>)>) {
+    if doc.origin.is_none() {
+        return canonical_with_layout(doc);
+    }
+    let origin = doc.origin.as_deref().unwrap_or_default();
     let current: std::collections::HashSet<BlockId> =
         doc.children(doc.root).iter().copied().collect();
     let mut emitted = std::collections::HashSet::new();
     let mut order = 0;
     let mut previous_generic = false;
     let mut out = String::new();
+    let mut layout = Vec::new();
     let top = doc.children(doc.root);
     let last_original = top.iter().rposition(|id| {
         doc.origin_order
@@ -43,6 +51,7 @@ pub(crate) fn serialize(doc: &EditorDocument) -> String {
             .any(|(original, _, _)| original == id)
     });
     for (index, id) in top.iter().copied().enumerate() {
+        let start = out.len();
         let following_nonempty = top[index + 1..]
             .iter()
             .any(|other| !block(doc, *other).is_empty());
@@ -106,6 +115,7 @@ pub(crate) fn serialize(doc: &EditorDocument) -> String {
                         .is_some_and(|tail| !tail.is_empty())
                     && last_original.is_some_and(|last| index > last)
                 {
+                    layout.push((id, start..out.len()));
                     continue;
                 }
                 if !text.is_empty() {
@@ -130,11 +140,152 @@ pub(crate) fn serialize(doc: &EditorDocument) -> String {
                 previous_generic = true;
             }
         }
+        layout.push((id, start..out.len()));
     }
     if let Some(tail) = &doc.origin_tail {
         out.push_str(tail);
     }
+    (out, layout)
+}
+
+/// The canonical writer's output, with each top-level block's range found by
+/// matching its own serialization in order. The text is exactly what the
+/// writer produces for the whole document.
+fn canonical_with_layout(doc: &EditorDocument) -> (String, Vec<(BlockId, std::ops::Range<usize>)>) {
+    let text = block(doc, doc.root);
+    let mut layout = Vec::new();
+    let mut cursor = 0;
+    for id in doc.children(doc.root) {
+        let repr = block(doc, *id);
+        if repr.is_empty() {
+            layout.push((*id, cursor..cursor));
+            continue;
+        }
+        match text.get(cursor..).and_then(|rest| rest.find(&repr)) {
+            Some(at) => {
+                let start = cursor + at;
+                layout.push((*id, start..start + repr.len()));
+                cursor = start + repr.len();
+            }
+            None => layout.push((*id, cursor..cursor)),
+        }
+    }
+    (text, layout)
+}
+
+/// Output ranges of the caret leaves under one top-level block, found by
+/// serializing each leaf and matching it in order inside `text`.
+pub(crate) fn leaf_layout(
+    doc: &EditorDocument,
+    id: BlockId,
+    text: &str,
+) -> Vec<(BlockId, std::ops::Range<usize>)> {
+    let mut leaves = Vec::new();
+    collect_leaves(doc, id, &mut leaves);
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    for leaf in leaves {
+        let (repr, raw) = match doc.get(leaf).map(|entry| &entry.content) {
+            Some(BlockContent::Inline(inline)) => {
+                (inline_markdown(inline), Some(inline.text().to_owned()))
+            }
+            Some(BlockContent::Plain(_)) | Some(BlockContent::Atom(_)) => (block(doc, leaf), None),
+            Some(BlockContent::Children(_)) | None => continue,
+        };
+        if repr.is_empty() && raw.as_deref().is_none_or(str::is_empty) {
+            continue;
+        }
+        let found = text
+            .get(cursor..)
+            .and_then(|rest| {
+                rest.find(&repr)
+                    .or_else(|| raw.as_deref().and_then(|raw| rest.find(raw)))
+            })
+            .map(|ix| cursor + ix);
+        let Some(found) = found else {
+            continue;
+        };
+        let len = if text[found..].starts_with(&repr) {
+            repr.len()
+        } else {
+            raw.as_deref().map_or(0, str::len)
+        };
+        let end = found + len;
+        out.push((leaf, found..end));
+        cursor = end;
+    }
     out
+}
+
+fn collect_leaves(doc: &EditorDocument, id: BlockId, out: &mut Vec<BlockId>) {
+    match doc.get(id).map(|entry| &entry.content) {
+        Some(BlockContent::Children(children)) => {
+            for child in children {
+                collect_leaves(doc, *child, out);
+            }
+        }
+        Some(_) => out.push(id),
+        None => {}
+    }
+}
+
+/// Map a byte offset into one inline leaf's serialized Markdown back to its
+/// native byte offset. Markdown punctuation the writer inserted is skipped,
+/// and an escaped native character maps from its backslash.
+pub(crate) fn native_offset_for_inline(inline: &InlineText, source: &str, offset: usize) -> usize {
+    inline_offset_map(inline, source)
+        .iter()
+        .rev()
+        .find(|(_, start)| *start <= offset)
+        .map(|(native, _)| *native)
+        .unwrap_or(0)
+}
+
+/// Pair every native byte offset of an inline leaf with the source offset it
+/// came from, in ascending native order, with the leaf's end last. A host that
+/// keeps a flat source buffer uses this to translate between the two without
+/// serializing the document once per query.
+pub(crate) fn inline_offset_map(inline: &InlineText, source: &str) -> Vec<(usize, usize)> {
+    let mut map = vec![(0usize, 0usize)];
+    let mut native = 0;
+    let mut cursor = 0;
+    for (range, _, atom) in inline.pieces() {
+        if let Some(atom) = atom {
+            let piece = match atom {
+                InlineAtom::Custom(node) => custom_markdown(node),
+                InlineAtom::Image(image) => {
+                    let alt = image.alt.as_deref().unwrap_or_default();
+                    format!("![{alt}]({})", markdown_destination(&image.url.to_string()))
+                }
+            };
+            if let Some(found) = source.get(cursor..).and_then(|rest| rest.find(&piece)) {
+                cursor += found;
+                map.push((native, cursor));
+                cursor += piece.len();
+            }
+            native += range.len();
+            map.push((native, cursor));
+            continue;
+        }
+        for (ix, ch) in inline.text()[range.clone()].char_indices() {
+            let found = source
+                .get(cursor..)
+                .and_then(|rest| rest.char_indices().find(|(_, c)| *c == ch))
+                .map(|(found, _)| cursor + found);
+            if let Some(found) = found {
+                let start = if found > 0 && source.as_bytes()[found - 1] == b'\\' {
+                    found - 1
+                } else {
+                    found
+                };
+                map.push((native + ix, start));
+                cursor = found + ch.len_utf8();
+            }
+        }
+        native += range.len();
+    }
+    map.push((native, source.len()));
+    map
 }
 
 pub(crate) fn join_blocks(doc: &EditorDocument, ids: &[BlockId]) -> String {

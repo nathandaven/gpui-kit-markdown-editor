@@ -112,3 +112,70 @@ fn preserve_keeps_the_table_an_edit_did_not_touch() {
     );
     assert!(editor.source().ends_with("xtail"));
 }
+
+#[test]
+fn position_at_source_offset_maps_paragraph_bytes() {
+    let editor = model("alpha\n\nbeta");
+    let start = editor.position_at_source_offset("alpha\n\n".len()).unwrap();
+    assert_eq!(editor.doc().leaf_text(start.block), Some("beta"));
+    assert_eq!(start.offset, 0);
+    let middle = editor
+        .position_at_source_offset("alpha\n\nbe".len())
+        .unwrap();
+    assert_eq!(middle.block, start.block);
+    assert_eq!(middle.offset, 2);
+    assert_eq!(editor.doc().leaf_text(middle.block), Some("beta"));
+}
+
+#[test]
+fn source_offset_at_position_inverts_the_mapping() {
+    let source = "alpha\n\nbeta\n\n# heading";
+    let editor = preserving(source);
+    let target = editor.position_at_source_offset(source.len() - 3).unwrap();
+    assert!(editor.source_offset_at_position(target).is_some());
+    assert!(
+        editor
+            .source_offset_at_position(BlockPosition::new(target.block, 0))
+            .is_some()
+    );
+}
+
+#[test]
+fn replace_source_range_edits_one_block_and_leaves_the_rest() {
+    let mut editor = model("alpha\n\nbeta");
+    editor.replace_source_range(0..5, "gamma").unwrap();
+    assert_eq!(editor.source(), "gamma\n\nbeta");
+    editor
+        .replace_source_range(0.."gamma".len(), "delta")
+        .unwrap();
+    assert_eq!(editor.source(), "delta\n\nbeta");
+    assert_eq!(editor.doc().check_invariants(), Ok(()));
+}
+
+#[test]
+fn replace_source_range_can_span_blocks() {
+    let mut editor = model("alpha\n\nbeta");
+    editor
+        .replace_source_range(0.."alpha\n\nbeta".len(), "one")
+        .unwrap();
+    assert_eq!(editor.source(), "one");
+    assert_eq!(editor.doc().check_invariants(), Ok(()));
+}
+
+#[test]
+fn layouts_cover_blocks_and_leaves_in_order() {
+    let editor = preserving("# T\n\n| a | b |\n| --- | --- |\n| c | d |");
+    let blocks = editor.source_layout();
+    assert_eq!(blocks.len(), 2, "a heading and a table: {blocks:?}");
+    for pair in blocks.windows(2) {
+        assert!(pair[0].1.end <= pair[1].1.start);
+    }
+    let leaves = editor.source_leaf_layout();
+    assert!(
+        leaves.len() >= 3,
+        "the heading and both table cells: {leaves:?}"
+    );
+    for (_, range) in &leaves {
+        assert!(range.start < range.end, "a leaf covers text: {range:?}");
+    }
+}

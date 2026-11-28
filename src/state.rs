@@ -622,6 +622,46 @@ impl BlockEditorState {
         self.model.source_snapshot()
     }
 
+    /// The caret position at a byte offset into [`Self::source`].
+    pub fn position_at_source_offset(&self, offset: usize) -> Option<BlockPosition> {
+        self.model.position_at_source_offset(offset)
+    }
+
+    /// The byte offset into [`Self::source`] that holds `position`.
+    ///
+    /// The inverse of [`Self::position_at_source_offset`], for hosts that keep
+    /// a flat source buffer (a vim adapter, say) and need to read the caret
+    /// back as an offset.
+    pub fn source_offset_at_position(&self, position: BlockPosition) -> Option<usize> {
+        self.model.source_offset_at_position(position)
+    }
+
+    /// The top-level blocks as `(block, source range)` pairs, in document
+    /// order.
+    pub fn source_layout(&self) -> Vec<(BlockId, std::ops::Range<usize>)> {
+        self.model.source_layout()
+    }
+
+    /// Every caret-bearing leaf as `(block, source range)`, in document order.
+    pub fn source_leaf_layout(&self) -> Vec<(BlockId, std::ops::Range<usize>)> {
+        self.model.source_leaf_layout()
+    }
+
+    /// Replace a byte range of [`Self::source`] with plain Markdown text.
+    pub fn replace_source_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), super::SourceEditError> {
+        if self.readonly || self.marked.is_some() {
+            return Err(super::SourceEditError::InvalidRange);
+        }
+        self.model.replace_source_range(range, text)?;
+        self.after_edit(EditOrigin::Api, cx);
+        Ok(())
+    }
+
     pub fn capture_caret(&self) -> Result<super::CapturedRange, super::CapturedRangeError> {
         self.model.capture_caret()
     }

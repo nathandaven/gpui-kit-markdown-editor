@@ -14,6 +14,7 @@ use super::{
     command::CommandError,
     document::{DocumentRef, EditorDocument},
     host::SourceFidelity,
+    id::BlockId,
     import::{ImportOptions, parse_document},
     kind::BlockKind,
     marks::{MarkKind, MarkSet, MarkState},
@@ -136,6 +137,181 @@ impl BlockEditorModel {
     /// through the writer. The default writes every block canonically.
     pub fn source(&self) -> String {
         self.source_snapshot().text().to_string()
+    }
+
+    /// The caret position at a byte offset into [`Self::source`].
+    ///
+    /// Offsets inside a block's Markdown markers map to the nearest native
+    /// position. Hosts that keep a flat source buffer use this to translate
+    /// edits into block positions.
+    pub fn position_at_source_offset(&self, offset: usize) -> Option<BlockPosition> {
+        let (source, layout) = super::serialize::serialize_with_layout(&self.doc);
+        if layout.is_empty() {
+            return Some(self.doc.first_caret());
+        }
+        let offset = offset.min(source.len());
+        let offset = (0..=offset)
+            .rev()
+            .find(|offset| source.is_char_boundary(*offset))
+            .unwrap_or(0);
+        let (top, top_range) = layout
+            .iter()
+            .find(|(_, range)| offset <= range.end)
+            .or_else(|| layout.last())?;
+        let local = offset.saturating_sub(top_range.start);
+        let text = source.get(top_range.clone())?;
+        let leaves = super::serialize::leaf_layout(&self.doc, *top, text);
+        let Some((leaf, leaf_range)) = leaves
+            .iter()
+            .find(|(_, range)| local < range.end)
+            .or_else(|| leaves.last())
+        else {
+            // The block has no locatable leaf at this offset (frontmatter is
+            // a code block whose serialized form does not text-match). A
+            // top-level leaf block maps onto itself; anything else falls back
+            // to the first leaf at the block's start and the last past it.
+            let content = self.doc.get(*top).map(|entry| &entry.content);
+            let leaf = match content {
+                Some(super::document::BlockContent::Plain(_))
+                | Some(super::document::BlockContent::Inline(_))
+                | Some(super::document::BlockContent::Atom(_)) => *top,
+                _ => if local == 0 {
+                    self.doc.leaves().first()
+                } else {
+                    self.doc.leaves().last()
+                }
+                .copied()?,
+            };
+            let max = self.doc.leaf_len(leaf).unwrap_or(0);
+            let offset = match content {
+                Some(super::document::BlockContent::Atom(_)) => usize::from(local > 0),
+                _ => local.min(max),
+            };
+            return Some(BlockPosition::new(leaf, offset));
+        };
+        let inside = local.saturating_sub(leaf_range.start);
+        let position = match self.doc.get(*leaf).map(|entry| &entry.content) {
+            Some(super::document::BlockContent::Inline(inline)) => {
+                let repr = text.get(leaf_range.clone()).unwrap_or_default();
+                let native = super::serialize::native_offset_for_inline(inline, repr, inside);
+                BlockPosition::new(*leaf, native)
+            }
+            Some(super::document::BlockContent::Plain(code)) => {
+                let repr = text.get(leaf_range.clone()).unwrap_or_default();
+                let body_start = repr.find('\n').map_or(0, |ix| ix + 1);
+                let body_end = repr.rfind('\n').unwrap_or(repr.len());
+                let native = inside
+                    .saturating_sub(body_start)
+                    .min(body_end.saturating_sub(body_start))
+                    .min(code.len());
+                BlockPosition::new(*leaf, native)
+            }
+            Some(super::document::BlockContent::Atom(_)) => {
+                BlockPosition::new(*leaf, usize::from(inside > 0))
+            }
+            _ => return Some(self.doc.first_caret()),
+        };
+        Some(self.doc.clamp(position))
+    }
+
+    /// The top-level blocks as `(block, source range)` pairs, in document
+    /// order, so a host working in flat source offsets can tell which block a
+    /// position belongs to.
+    pub fn source_layout(&self) -> Vec<(BlockId, std::ops::Range<usize>)> {
+        super::serialize::serialize_with_layout(&self.doc).1
+    }
+
+    /// Every caret-bearing leaf as `(block, source range)`, in document
+    /// order, so a host can clamp a motion to the leaf it started in (a table
+    /// cell, a list item) instead of the whole top-level block.
+    pub fn source_leaf_layout(&self) -> Vec<(BlockId, std::ops::Range<usize>)> {
+        let (source, layout) = super::serialize::serialize_with_layout(&self.doc);
+        let mut out = Vec::new();
+        for (top, top_range) in &layout {
+            let Some(text) = source.get(top_range.clone()) else {
+                continue;
+            };
+            for (leaf, leaf_range) in super::serialize::leaf_layout(&self.doc, *top, text) {
+                out.push((
+                    leaf,
+                    top_range.start + leaf_range.start..top_range.start + leaf_range.end,
+                ));
+            }
+        }
+        out
+    }
+
+    /// The byte offset into [`Self::source`] that holds `position`.
+    ///
+    /// The inverse of [`Self::position_at_source_offset`], for hosts that keep
+    /// a flat source buffer (a vim adapter, say) and need to read a block
+    /// position back as an offset.
+    pub fn source_offset_at_position(&self, position: BlockPosition) -> Option<usize> {
+        // `position_at_source_offset` is monotonic in the offset, so the
+        // inverse is a binary search for the largest offset whose position
+        // does not pass `position`. This also covers leaves the text layout
+        // cannot locate (frontmatter and other atoms), which snap to the
+        // atom's start or end.
+        let len = self.source().len();
+        let mut lo = 0;
+        let mut hi = len;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let at_or_before = match self.position_at_source_offset(mid) {
+                Some(pos) => self
+                    .doc
+                    .cmp_positions(pos, position)
+                    .is_ok_and(|ord| ord != std::cmp::Ordering::Greater),
+                None => true,
+            };
+            if at_or_before {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Some(lo)
+    }
+
+    /// Replace a byte range of [`Self::source`] with plain Markdown text.
+    ///
+    /// The range and the insert use source offsets, so a host with a flat
+    /// buffer (a vim adapter, say) does not need to know block ids. The edit is
+    /// one undoable transaction and leaves the caret after the inserted text.
+    pub fn replace_source_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        text: &str,
+    ) -> Result<(), super::SourceEditError> {
+        if range.start > range.end {
+            return Err(super::SourceEditError::InvalidRange);
+        }
+        let start = self
+            .position_at_source_offset(range.start)
+            .ok_or(super::SourceEditError::InvalidRange)?;
+        let end = self
+            .position_at_source_offset(range.end)
+            .ok_or(super::SourceEditError::InvalidRange)?;
+        let (anchor, head) = if self
+            .doc
+            .cmp_positions(start, end)
+            .is_ok_and(std::cmp::Ordering::is_le)
+        {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        let selection = BlockSelection::Text { anchor, head };
+        self.doc
+            .validate_selection(&selection)
+            .map_err(super::SourceEditError::Selection)?;
+        let before = self.selection.clone();
+        self.selection = selection;
+        if let Err(error) = self.insert_text(text, EditOrigin::Api) {
+            self.selection = before;
+            return Err(super::SourceEditError::Edit(error));
+        }
+        Ok(())
     }
 
     /// Document revision; bumped by every committed transaction.
