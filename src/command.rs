@@ -427,7 +427,7 @@ impl BlockEditorModel {
                     super::import::collect_definitions(&parsed, &mut defs);
                     let mut blocks = Vec::new();
                     for node in parsed.iter() {
-                        super::import::import_block(node, &defs, &mut blocks);
+                        super::import::import_block(node, &defs, None, &mut blocks);
                     }
                     match (blocks.len(), blocks.pop()) {
                         (1, Some(block)) if block.kind == BlockKindData::Paragraph => {
@@ -1050,7 +1050,7 @@ impl BlockEditorModel {
         super::import::collect_definitions(&parsed, &mut defs);
         let mut blocks = Vec::new();
         for node in parsed.iter() {
-            super::import::import_block(node, &defs, &mut blocks);
+            super::import::import_block(node, &defs, None, &mut blocks);
         }
         // Nothing structural (one paragraph, soft line breaks only): plain
         // text, where each line becomes a block as typed.

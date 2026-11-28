@@ -28,7 +28,7 @@ fn shapes(nodes: &[BlockNode]) -> String {
     collect_definitions(nodes, &mut defs);
     let mut blocks = Vec::new();
     for node in nodes {
-        import_block(node, &defs, &mut blocks);
+        import_block(node, &defs, None, &mut blocks);
     }
     let mut out = String::new();
     for block in &blocks {

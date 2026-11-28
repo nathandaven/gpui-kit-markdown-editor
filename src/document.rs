@@ -1,7 +1,10 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::{
+    atoms::InlineAtomScanner,
+    host::SourceFidelity,
     id::BlockId,
     inline::InlineText,
     kind::{BlockKind, BlockKindData},
@@ -34,6 +37,10 @@ pub(crate) struct BlockEntry {
     pub(crate) parent: Option<BlockId>,
     pub(crate) kind: BlockKindData,
     pub(crate) content: BlockContent,
+    /// Byte range of the block in the source this document was loaded from.
+    /// Edits keep the range; `source()` uses it to copy unedited blocks
+    /// verbatim. `None` for blocks created after import.
+    pub(crate) span: Option<Range<usize>>,
 }
 
 /// The editing model: block tree with stable ids (design §4.2, D4).
@@ -45,6 +52,22 @@ pub(crate) struct EditorDocument {
     /// Set by structural steps; the order index is rebuilt at commit.
     pub(crate) structure_dirty: bool,
     pub(crate) extensions: Arc<MarkdownExtensions>,
+    /// How `source()` writes the document back.
+    pub(crate) fidelity: SourceFidelity,
+    /// The scanner the importer runs over each text run, if the host set one.
+    pub(crate) inline_atoms: Option<InlineAtomScanner>,
+    /// The source the document was loaded from. `None` until a source is
+    /// parsed, and after a document is built only from edits.
+    pub(crate) origin: Option<String>,
+    /// Original top-level order: block id, source gap before it, and its own
+    /// source span. Removed blocks are skipped by id, so no deleted bytes
+    /// reappear, and moved blocks fall back to the canonical writer.
+    pub(crate) origin_order: Vec<(BlockId, Range<usize>, Range<usize>)>,
+    /// Source after the last original top-level block.
+    pub(crate) origin_tail: Option<String>,
+    /// True after every edit has been undone. `source()` then copies every
+    /// original block, even ones earlier edits touched.
+    pub(crate) origin_clean: bool,
     /// Per-block content revision, bumped for a block and all its ancestors
     /// by every step that touches it; absent means never edited. The view
     /// re-projects a top-level block only when its revision changes.
@@ -64,6 +87,7 @@ impl EditorDocument {
                 parent: None,
                 kind: BlockKindData::Root,
                 content: BlockContent::Children(vec![paragraph]),
+                span: None,
             },
         );
         blocks.insert(
@@ -72,6 +96,7 @@ impl EditorDocument {
                 parent: Some(root),
                 kind: BlockKindData::Paragraph,
                 content: BlockContent::Inline(InlineText::new()),
+                span: None,
             },
         );
         let mut doc = Self {
@@ -81,6 +106,12 @@ impl EditorDocument {
             order: OrderIndex::default(),
             structure_dirty: true,
             extensions,
+            fidelity: SourceFidelity::Canonical,
+            inline_atoms: None,
+            origin: None,
+            origin_order: Vec::new(),
+            origin_tail: None,
+            origin_clean: false,
             block_revisions: HashMap::new(),
             edit_counter: 0,
         };
@@ -90,6 +121,7 @@ impl EditorDocument {
 
     /// Bump the content revision of `id` and its ancestors.
     pub(crate) fn touch(&mut self, id: BlockId) {
+        self.origin_clean = false;
         self.edit_counter += 1;
         let mut next = Some(id);
         while let Some(id) = next {
@@ -263,6 +295,7 @@ impl EditorDocument {
                 parent,
                 kind: block.kind,
                 content,
+                span: block.span,
             },
         );
     }
@@ -299,6 +332,7 @@ impl EditorDocument {
             id,
             kind: entry.kind,
             content,
+            span: entry.span,
         })
     }
 

@@ -11,10 +11,13 @@ use gpui::{
 };
 
 use super::{
+    atoms::InlineAtomScanner,
     command::{CommandError, EditorCommand},
     editor::BlockEditorModel,
     frame::FrameLayout,
+    host::SourceFidelity,
     id::BlockId,
+    inline::InlineAtom,
     kind::BlockKind,
     marks::MarkKind,
     position::BlockPosition,
@@ -291,6 +294,13 @@ pub enum BlockEditorEvent {
     LinkClicked {
         url: SharedString,
     },
+    /// A click on a host atom from [`InlineAtomScanner`](crate::InlineAtomScanner):
+    /// its stable plugin name and the text it shows. The editor does not
+    /// interpret either.
+    AtomClicked {
+        name: SharedString,
+        text: SharedString,
+    },
     /// The link under the mouse changed (`None` when it left a link).
     LinkHovered {
         url: Option<SharedString>,
@@ -361,6 +371,112 @@ struct Marked {
     range: Range<usize>,
 }
 
+/// One line as the editor draws it: the source bytes on that line, and the
+/// offsets in the leaf's own text that they occupy.
+///
+/// A host that drives a flat buffer of what is on screen (a vim adapter, say)
+/// builds its lines from these, so a visual row is a real line with a caret
+/// position at each end.
+#[derive(Clone, Debug)]
+pub struct RenderedLine {
+    block: BlockId,
+    source: Range<usize>,
+    native: Range<usize>,
+    /// `(native, source)` pairs for a line whose Markdown markup makes the two
+    /// coordinates differ. Empty when the line is plain text.
+    map: Vec<(usize, usize)>,
+}
+
+impl RenderedLine {
+    /// The leaf the line is drawn from.
+    pub fn block(&self) -> BlockId {
+        self.block
+    }
+
+    /// The line's bytes in [`BlockEditorState::source`].
+    pub fn source(&self) -> Range<usize> {
+        self.source.clone()
+    }
+
+    /// The line's bytes in the leaf's own text.
+    pub fn native(&self) -> Range<usize> {
+        self.native.clone()
+    }
+
+    /// The leaf offset that byte `column` into the line's source text holds.
+    pub fn native_at(&self, column: usize) -> usize {
+        let column = column.min(self.source.len());
+        if self.map.is_empty() {
+            return self.native.start + column;
+        }
+        let at = self.source.start + column;
+        self.map
+            .iter()
+            .rev()
+            .find(|(_, source)| *source <= at)
+            .map(|(native, _)| *native)
+            .unwrap_or(self.native.start)
+    }
+
+    /// The byte column into the line's source text that holds leaf `native`.
+    pub fn column_for(&self, native: usize) -> usize {
+        if self.map.is_empty() {
+            return native
+                .saturating_sub(self.native.start)
+                .min(self.source.len());
+        }
+        self.map
+            .iter()
+            .rev()
+            .find(|(at, _)| *at <= native)
+            .map(|(_, source)| source.saturating_sub(self.source.start))
+            .unwrap_or(0)
+            .min(self.source.len())
+    }
+}
+
+/// Pair every native offset of one leaf with the source offset it came from.
+fn leaf_offset_map(
+    doc: &super::document::EditorDocument,
+    block: BlockId,
+    repr: &str,
+    start: usize,
+) -> Vec<(usize, usize)> {
+    match doc.get(block).map(|entry| &entry.content) {
+        Some(super::document::BlockContent::Inline(inline)) => {
+            super::serialize::inline_offset_map(inline, repr)
+                .into_iter()
+                .map(|(native, at)| (native, start + at))
+                .collect()
+        }
+        Some(super::document::BlockContent::Plain(code)) => {
+            // a fence's body starts on the line after its info string
+            let body = repr.find('\n').map_or(0, |ix| ix + 1);
+            (0..=code.len())
+                .filter(|native| code.is_char_boundary(*native))
+                .map(|native| (native, start + body + native))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The source range one line's native range covers, and whether the line is
+/// plain text that maps byte for byte.
+fn line_source_range(map: &[(usize, usize)], native: &Range<usize>) -> (Range<usize>, bool) {
+    let at = |offset: usize| {
+        map.iter()
+            .rev()
+            .find(|(native, _)| *native <= offset)
+            .map(|(_, source)| *source)
+            .unwrap_or(0)
+    };
+    let start = at(native.start);
+    let end = at(native.end).max(start);
+    let plain = end - start == native.end - native.start;
+    (start..end, plain)
+}
+
 pub struct BlockEditorState {
     /// Hidden by [`ToggleToolbar`] / [`Self::set_toolbar_hidden`].
     pub(crate) toolbar_hidden: bool,
@@ -403,6 +519,9 @@ pub struct BlockEditorState {
     pub(crate) table_hover: Vec<(BlockId, crate::TableLine)>,
     /// The pointer is on a table grip (grab cursor).
     pub(crate) grip_hover: bool,
+    /// Draw the caret as a hollow block around the character under it, the
+    /// way a Vim host in normal mode wants it, instead of a thin line.
+    block_caret: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -417,6 +536,17 @@ impl Focusable for BlockEditorState {
 impl BlockEditorState {
     /// Create an editor holding one empty paragraph.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_extensions(window, cx, MarkdownExtensions::default())
+    }
+
+    /// Create an empty editor that parses and renders with the caller's
+    /// Markdown extensions. Pass the same extensions reading mode uses so
+    /// frontmatter, callouts, math, and other plugins round-trip.
+    pub fn new_with_extensions(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        extensions: MarkdownExtensions,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         let blink_cursor = cx.new(|_| BlinkCursor::new());
         // Focus and blink wiring as in `InputBaseState::new_in_mode` (§7.1).
@@ -438,7 +568,7 @@ impl BlockEditorState {
                 }
             }),
         ];
-        let model = BlockEditorModel::from_markdown("", MarkdownExtensions::default())
+        let model = BlockEditorModel::from_markdown("", extensions)
             .unwrap_or_else(|_| unreachable!("empty source always parses"));
         Self {
             model,
@@ -467,6 +597,7 @@ impl BlockEditorState {
             input_rule_filter: None,
             hovered_link: None,
             pointer_hand: false,
+            block_caret: false,
             table_menu: None,
             table_hover: Vec::new(),
             grip_hover: false,
@@ -570,6 +701,37 @@ impl BlockEditorState {
             })
     }
 
+    /// Builder: the Markdown extensions used for parsing and rendering.
+    ///
+    /// Call this before [`Self::with_source`]. Prefer
+    /// [`Self::new_with_extensions`] when the extensions are known up front.
+    pub fn with_extensions(mut self, extensions: MarkdownExtensions) -> Self {
+        let _ = self.model.set_extensions(extensions);
+        self.projection.invalidate();
+        self
+    }
+
+    /// Builder: keep the bytes of blocks an edit never touched.
+    ///
+    /// The default, [`SourceFidelity::Canonical`], writes every block with
+    /// the canonical writer. Call this before [`Self::with_source`] so the
+    /// text that gets kept is the text the document loaded.
+    pub fn with_source_fidelity(mut self, fidelity: SourceFidelity) -> Self {
+        let _ = self.model.set_fidelity(fidelity);
+        self.projection.invalidate();
+        self
+    }
+
+    /// Builder: scan each text run for host atoms.
+    ///
+    /// The scanner decides what the syntax is, so the editor stays free of
+    /// host-specific syntax. Call this before [`Self::with_source`].
+    pub fn with_inline_atoms(mut self, scanner: InlineAtomScanner) -> Self {
+        let _ = self.model.set_inline_atoms(Some(scanner));
+        self.projection.invalidate();
+        self
+    }
+
     /// Builder: initial Markdown.
     pub fn with_source(mut self, source: &str) -> Self {
         let _ = self.model.set_source(source);
@@ -593,9 +755,50 @@ impl BlockEditorState {
         self.model.source()
     }
 
-    /// Shared canonical source, materialized at most once per revision.
+    /// Shared source, materialized at most once per revision. Unedited
+    /// blocks keep their original bytes.
     pub fn source_snapshot(&self) -> super::SourceSnapshot {
         self.model.source_snapshot()
+    }
+
+    /// The caret position at a byte offset into [`Self::source`].
+    pub fn position_at_source_offset(&self, offset: usize) -> Option<BlockPosition> {
+        self.model.position_at_source_offset(offset)
+    }
+
+    /// The byte offset into [`Self::source`] that holds `position`.
+    ///
+    /// The inverse of [`Self::position_at_source_offset`], for hosts that keep
+    /// a flat source buffer (a vim adapter, say) and need to read the caret
+    /// back as an offset.
+    pub fn source_offset_at_position(&self, position: BlockPosition) -> Option<usize> {
+        self.model.source_offset_at_position(position)
+    }
+
+    /// The top-level blocks as `(block, source range)` pairs, in document
+    /// order.
+    pub fn source_layout(&self) -> Vec<(BlockId, std::ops::Range<usize>)> {
+        self.model.source_layout()
+    }
+
+    /// Every caret-bearing leaf as `(block, source range)`, in document order.
+    pub fn source_leaf_layout(&self) -> Vec<(BlockId, std::ops::Range<usize>)> {
+        self.model.source_leaf_layout()
+    }
+
+    /// Replace a byte range of [`Self::source`] with plain Markdown text.
+    pub fn replace_source_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), super::SourceEditError> {
+        if self.readonly || self.marked.is_some() {
+            return Err(super::SourceEditError::InvalidRange);
+        }
+        self.model.replace_source_range(range, text)?;
+        self.after_edit(EditOrigin::Api, cx);
+        Ok(())
     }
 
     pub fn capture_caret(&self) -> Result<super::CapturedRange, super::CapturedRangeError> {
@@ -662,6 +865,172 @@ impl BlockEditorState {
         self.reveal.set(true);
         cx.notify();
     }
+
+    /// How many frames have been painted; changes on scroll and relayout even
+    /// when the document revision did not, so a reader can rebuild anything
+    /// derived from the visible lines.
+    pub fn frame_paints(&self) -> u64 {
+        self.frame.borrow().paints
+    }
+
+    /// Every line the editor draws, in document order: a soft-wrapped
+    /// paragraph yields one entry per wrapped row, a table row one entry per
+    /// cell, and a code fence one per line of its body.
+    ///
+    /// A host that keeps a flat buffer of what is on screen (a vim adapter,
+    /// say) builds its lines from these, so a line is a real line with a caret
+    /// position at each end. When the last frame was laid out from an older
+    /// revision than the document, the answer falls back to one line per leaf:
+    /// soft wraps and table cells are lost until the editor paints again, but
+    /// every line still names the leaf it belongs to.
+    pub fn rendered_lines(&self) -> Vec<RenderedLine> {
+        let (source, _) = super::serialize::serialize_with_layout(&self.model.doc);
+        let leaves: std::collections::HashMap<BlockId, Range<usize>> =
+            self.source_leaf_layout().into_iter().collect();
+        let frame = self.frame.borrow();
+        let current = frame.revision == self.model.revision();
+        let mut out = Vec::new();
+        if current {
+            for leaf in &frame.leaves {
+                let Some(range) = leaves.get(&leaf.info.block) else {
+                    continue;
+                };
+                let repr = source.get(range.clone()).unwrap_or_default();
+                let map = leaf_offset_map(&self.model.doc, leaf.info.block, repr, range.start);
+                for native in leaf.line_ranges() {
+                    out.push(self.rendered_line(leaf.info.block, native, &map));
+                }
+            }
+            // leaves the frame does not draw (code blocks such as frontmatter
+            // register no geometry) still get one line each, so a host can
+            // navigate into them
+            let drawn: std::collections::HashSet<BlockId> =
+                out.iter().map(|line| line.block()).collect();
+            for (block, range) in self.source_leaf_layout() {
+                if drawn.contains(&block) {
+                    continue;
+                }
+                let Some(len) = self.model.doc.leaf_len(block) else {
+                    continue;
+                };
+                // A leaf with no text that the frame does not paint draws no
+                // line, such as the empty block normalization leaves after a
+                // table.
+                if len == 0 {
+                    continue;
+                }
+                let repr = source.get(range.clone()).unwrap_or_default();
+                // an atom (frontmatter) has no text map, so one line over the
+                // whole block would collapse to an empty range at offset 0.
+                // Give it one line per source line and let the last one map
+                // to the atom's end, so a `k` from below lands on its bottom.
+                if matches!(
+                    self.model.doc.get(block).map(|entry| &entry.content),
+                    Some(super::document::BlockContent::Atom(_))
+                ) {
+                    out.extend(self.atom_lines(block, range.clone(), &source));
+                    continue;
+                }
+                let map = leaf_offset_map(&self.model.doc, block, repr, range.start);
+                out.push(self.rendered_line(block, 0..len, &map));
+            }
+            // top-level leaf blocks the leaf layout cannot locate (frontmatter)
+            // still get one line over their source range
+            for (block, range) in self.model.source_layout() {
+                if drawn.contains(&block) || out.iter().any(|line| line.block() == block) {
+                    continue;
+                }
+                let is_leaf = self
+                    .model
+                    .document()
+                    .block(block)
+                    .is_some_and(|b| b.text().is_some());
+                if !is_leaf {
+                    continue;
+                }
+                let len = self
+                    .model
+                    .doc
+                    .leaf_len(block)
+                    .unwrap_or(range.end - range.start);
+                if len == 0 {
+                    continue;
+                }
+                let repr = source.get(range.clone()).unwrap_or_default();
+                let map = leaf_offset_map(&self.model.doc, block, repr, range.start);
+                out.push(self.rendered_line(block, 0..len, &map));
+            }
+            out.sort_by_key(|line| line.source().start);
+        }
+        if !current {
+            out.clear();
+            for (block, range) in self.source_leaf_layout() {
+                let Some(len) = self.model.doc.leaf_len(block) else {
+                    continue;
+                };
+                let repr = source.get(range.clone()).unwrap_or_default();
+                let map = leaf_offset_map(&self.model.doc, block, repr, range.start);
+                out.push(self.rendered_line(block, 0..len, &map));
+            }
+        }
+        out
+    }
+
+    /// One rendered line per source line of a block the leaf layout cannot
+    /// map, such as frontmatter.
+    ///
+    /// An atom has two caret positions, its start and its end. The first
+    /// source line maps to the start and every later line to the end, so a
+    /// host that steps down into it from above lands on its bottom line.
+    fn atom_lines(&self, block: BlockId, range: Range<usize>, source: &str) -> Vec<RenderedLine> {
+        let mut out = Vec::new();
+        let mut start = range.start;
+        let mut first = true;
+        loop {
+            let end = source
+                .get(start..range.end)
+                .and_then(|text| text.find('\n'))
+                .map_or(range.end, |ix| start + ix);
+            let native = if first { 0..1 } else { 1..1 };
+            out.push(RenderedLine {
+                block,
+                source: start..end,
+                native,
+                map: Vec::new(),
+            });
+            first = false;
+            if end >= range.end {
+                break;
+            }
+            start = end + 1;
+        }
+        out
+    }
+
+    /// One line, from a leaf's native range and that leaf's offset map.
+    fn rendered_line(
+        &self,
+        block: BlockId,
+        native: Range<usize>,
+        map: &[(usize, usize)],
+    ) -> RenderedLine {
+        let (source, plain) = line_source_range(map, &native);
+        let inside = if plain {
+            Vec::new()
+        } else {
+            map.iter()
+                .filter(|(at, _)| *at >= native.start && *at <= native.end)
+                .map(|(at, source)| (at - native.start, *source))
+                .collect()
+        };
+        RenderedLine {
+            block,
+            source,
+            native,
+            map: inside,
+        }
+    }
+
     /// Fence host callbacks on external owner changes without reparsing content.
     pub fn invalidate_captures(&mut self) {
         self.model.invalidate_captures();
@@ -718,6 +1087,20 @@ impl BlockEditorState {
     pub fn set_readonly(&mut self, readonly: bool, cx: &mut Context<Self>) {
         self.readonly = readonly;
         cx.notify();
+    }
+
+    /// Whether the caret paints as a hollow block (`[]`) around the character
+    /// under it instead of a thin line.
+    pub fn block_caret(&self) -> bool {
+        self.block_caret
+    }
+
+    /// Switch the caret between the thin line and the hollow Vim-style block.
+    pub fn set_block_caret(&mut self, block: bool, cx: &mut Context<Self>) {
+        if self.block_caret != block {
+            self.block_caret = block;
+            cx.notify();
+        }
     }
 
     /// Whether the optional toolbar is hidden. Only matters when the host
@@ -1477,6 +1860,34 @@ impl BlockEditorState {
         Some((pos.block, range, url))
     }
 
+    /// The host atom under the window point `at`: its stable plugin name and
+    /// the text it shows.
+    pub(crate) fn atom_at(&self, at: Point<Pixels>) -> Option<(SharedString, SharedString)> {
+        let pos = {
+            let frame = self.frame.borrow();
+            let pos = frame.hit_test(at)?;
+            if !frame.leaf(pos.block)?.bounds().contains(&at) {
+                return None;
+            }
+            pos
+        };
+        let inline = self.model.doc.inline(pos.block)?;
+        // A click inside an atom reports its start, and a click on its right
+        // half reports its end, which is also the next run's start.
+        let atom = inline.pieces().find_map(|(range, _, atom)| {
+            (range.contains(&pos.offset) || (range.end == pos.offset && atom.is_some()))
+                .then_some(atom)
+                .flatten()
+        })?;
+        let InlineAtom::Custom(node) = atom else {
+            return None;
+        };
+        Some((
+            SharedString::from(node.name()),
+            SharedString::from(node.accessibility_name()),
+        ))
+    }
+
     /// The url of the link under the mouse, if any (D14 hover).
     pub fn hovered_link(&self) -> Option<&SharedString> {
         self.hovered_link.as_ref()
@@ -1485,7 +1896,9 @@ impl BlockEditorState {
     pub(crate) fn hover_at(&mut self, at: Point<Pixels>, secondary: bool, cx: &mut Context<Self>) {
         self.hover_table(at, cx);
         let url = self.link_at(at).map(|(_, _, url)| url);
-        let hand = self.task_checkbox_at(at).is_some() || (secondary && url.is_some());
+        let hand = self.task_checkbox_at(at).is_some()
+            || self.atom_at(at).is_some()
+            || (secondary && url.is_some());
         if hand != self.pointer_hand {
             self.pointer_hand = hand;
             cx.notify();
@@ -1503,6 +1916,18 @@ impl BlockEditorState {
         match self.link_at(at) {
             Some((_, _, url)) => {
                 cx.emit(BlockEditorEvent::LinkClicked { url });
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A click on a host atom: emit [`BlockEditorEvent::AtomClicked`].
+    /// Returns whether there was one.
+    pub(crate) fn follow_atom_at(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        match self.atom_at(at) {
+            Some((name, text)) => {
+                cx.emit(BlockEditorEvent::AtomClicked { name, text });
                 true
             }
             None => false,

@@ -7,6 +7,28 @@ All notable changes to this crate are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `BlockEditorState::new_with_extensions` and `with_extensions` take the
+  caller's `MarkdownExtensions`, so custom block and inline plugins parse,
+  render and round-trip through `source()`.
+- `with_source_fidelity(SourceFidelity::PreserveUnedited)` keeps the loaded
+  bytes of every block an edit never touched. `source()` writes only edited
+  blocks canonically and copies the rest from the text it loaded, so table
+  padding, list markers and trailing blank lines survive a save. The default
+  stays `SourceFidelity::Canonical`.
+- Source-offset mapping for hosts that keep a flat buffer:
+  `position_at_source_offset`, `source_offset_at_position`,
+  `replace_source_range`, `source_layout` and `source_leaf_layout`. The
+  mappings are stable while the document is unchanged only under
+  `SourceFidelity::PreserveUnedited`.
+- `rendered_lines`, `frame_paints` and `set_block_caret` expose the painted
+  rows, table cells and frame counter, and draw a hollow block caret for
+  normal-mode editing.
+- `with_inline_atoms` and the `InlineAtomScanner` callback let a host map its
+  own inline syntax to atoms, each with a byte range, a stable plugin name,
+  typed data and the written source. A click emits
+  `BlockEditorEvent::AtomClicked { name, text }`.
+
 ## [0.4.1] - 2026-11-25
 
 ### Added
