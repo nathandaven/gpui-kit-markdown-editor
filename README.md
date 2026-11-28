@@ -76,6 +76,34 @@ fn main() {
 }
 ```
 
+Hosts with their own Markdown plugins or inline syntax configure the editor
+before loading text:
+
+```rust
+use markdown_editor::{BlockEditorState, InlineAtomSpan, SourceFidelity};
+use std::sync::Arc;
+
+let state = BlockEditorState::new(window, cx)
+    // Plugins the reader uses, so the editor parses the same way.
+    .with_extensions(my_extensions)
+    // Keep the bytes of blocks no edit touched (default is canonical).
+    .with_source_fidelity(SourceFidelity::PreserveUnedited)
+    // Turn host syntax into atoms; the editor never parses it itself.
+    .with_inline_atoms(Arc::new(|text: &str| {
+        scan_mentions(text)
+            .into_iter()
+            .map(|(range, handle)| {
+                InlineAtomSpan::new(range, "mention", handle.clone())
+                    .text(handle)
+            })
+            .collect()
+    }))
+    .with_source(source);
+```
+
+A click on a scanned atom emits `BlockEditorEvent::AtomClicked { name, text }`,
+and the host's `MarkdownPlugin` renders it.
+
 A themed, content-sized wrapper lives in `markdown_editor::component`.
 
 Images load by default. Use `ImagePolicy::Placeholder` to show a placeholder
@@ -181,8 +209,10 @@ step (separate from plain Backspace/Delete); a line delete is its own.
   not exposed, and screen-reader behaviour is unverified.
 - Culling covers top-level blocks and long top-level lists; nested long lists
   and long tables are laid out in full.
-- No `source_offset` mapping, no pluggable input-rule registry, and events
-  carry no change summaries yet.
+- `source()` writes canonical Markdown by default. Hosts that need the
+  loaded bytes kept can opt in with
+  `with_source_fidelity(SourceFidelity::PreserveUnedited)`.
+- No pluggable input-rule registry, and events carry no change summaries yet.
 
 ## Build and run
 
