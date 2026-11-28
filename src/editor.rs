@@ -70,6 +70,28 @@ impl BlockEditorModel {
         Ok(())
     }
 
+    /// The Markdown extensions used for parsing and rendering.
+    ///
+    /// Reimports the current text, so call it before the document is edited.
+    pub fn set_extensions(&mut self, extensions: MarkdownExtensions) -> Result<(), SharedString> {
+        self.doc.extensions = Arc::new(super::import::preserve_source_extensions(extensions));
+        self.reimport()
+    }
+
+    /// Parse the current text again with the document's import options.
+    fn reimport(&mut self) -> Result<(), SharedString> {
+        let source = self.source();
+        let revision = self.doc.revision;
+        self.doc = parse_document(&source, self.doc.extensions.clone())?;
+        self.doc.revision = revision + 1;
+        self.selection = BlockSelection::caret(self.doc.first_caret());
+        self.stored_marks = None;
+        self.history.clear();
+        self.source_cache.replace(None);
+        self.prefix_cache.replace(None);
+        Ok(())
+    }
+
     /// The document as canonical Markdown.
     pub fn source(&self) -> String {
         self.source_snapshot().text().to_string()

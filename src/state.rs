@@ -417,6 +417,20 @@ impl Focusable for BlockEditorState {
 impl BlockEditorState {
     /// Create an editor holding one empty paragraph.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_extensions(window, cx, MarkdownExtensions::default())
+    }
+
+    /// Create an empty editor that parses and renders with the caller's
+    /// Markdown extensions.
+    ///
+    /// Pass the same extensions reading mode uses, so frontmatter, callouts,
+    /// math and other plugins round-trip. Prefer this over
+    /// [`Self::with_extensions`] when the extensions are known up front.
+    pub fn new_with_extensions(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        extensions: MarkdownExtensions,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         let blink_cursor = cx.new(|_| BlinkCursor::new());
         // Focus and blink wiring as in `InputBaseState::new_in_mode` (§7.1).
@@ -438,7 +452,7 @@ impl BlockEditorState {
                 }
             }),
         ];
-        let model = BlockEditorModel::from_markdown("", MarkdownExtensions::default())
+        let model = BlockEditorModel::from_markdown("", extensions)
             .unwrap_or_else(|_| unreachable!("empty source always parses"));
         Self {
             model,
@@ -472,6 +486,16 @@ impl BlockEditorState {
             grip_hover: false,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Builder: the Markdown extensions used for parsing and rendering.
+    ///
+    /// Call this before [`Self::with_source`] so the loaded text is parsed
+    /// with them. Reimports the current text, which clears history.
+    pub fn with_extensions(mut self, extensions: MarkdownExtensions) -> Self {
+        let _ = self.model.set_extensions(extensions);
+        self.projection.invalidate();
+        self
     }
 
     pub fn with_submit_policy(mut self, policy: SubmitPolicy) -> Self {

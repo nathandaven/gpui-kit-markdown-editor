@@ -1,4 +1,5 @@
 mod commands;
+mod extensions;
 mod host;
 mod projection;
 mod props;
