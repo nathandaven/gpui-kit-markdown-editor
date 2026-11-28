@@ -43,6 +43,7 @@
 // Resolve existing GPUI paths and macro expansions through the Kit facade.
 extern crate gpui_kit as gpui;
 
+mod atoms;
 mod command;
 mod cull;
 mod direct;
@@ -79,6 +80,7 @@ mod tests;
 pub mod component;
 mod toolbar;
 
+pub use atoms::{InlineAtomScanner, InlineAtomSpan};
 pub use command::{CommandError, EditorCommand};
 pub use document::{BlockRef, DocumentRef};
 pub use editor::BlockEditorModel;
@@ -88,7 +90,9 @@ pub use input_rule::InputRule;
 /// Shows or hides the optional toolbar. Unbound by default; bind it in the
 /// `"BlockEditor"` key context, e.g. `KeyBinding::new("cmd-shift-t", ToggleToolbar, Some("BlockEditor"))`.
 pub use state::ToggleToolbar;
-pub use state::{BlockEditorEvent, BlockEditorState, ClipboardPolicy, PasteRequest, SubmitPolicy};
+pub use state::{
+    BlockEditorEvent, BlockEditorState, ClipboardPolicy, PasteRequest, RenderedLine, SubmitPolicy,
+};
 pub use style::BlockEditorStyle;
 pub use table::{TableEdit, TableLine};
 pub use toolbar::EditorToolbar;
@@ -111,7 +115,9 @@ pub use position::{Affinity, BlockPosition, PositionError};
 pub use selection::{BlockSelection, SelectionError};
 pub use transaction::{EditOrigin, Transaction};
 
-pub use host::{CapturedRange, CapturedRangeError, SourceSnapshot};
+pub use host::{
+    CapturedRange, CapturedRangeError, SourceEditError, SourceFidelity, SourceSnapshot,
+};
 
 /// Whether image atoms may load resources while the editor presents them.
 /// `Placeholder` keeps the atomic document, source and selection but never

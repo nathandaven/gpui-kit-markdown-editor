@@ -1,12 +1,13 @@
 //! `markdown::parse` output (`BlockNode`) into the editor model.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use gpui::SharedString;
 
 use super::{
+    atoms::{InlineAtomScanner, valid_spans},
     document::{AtomData, BlockContent, EditorDocument},
+    host::SourceFidelity,
     inline::{InlineAtom, InlineText},
     kind::BlockKindData,
     step::DetachedBlock,
@@ -17,12 +18,26 @@ use gpui_kit::base::text::{
     editor_host::{BlockNode, InlineNode, LinkMark, Paragraph, TextMark, parse_markdown},
 };
 
+/// What the importer parses with and how the document writes back.
+pub(crate) struct ImportOptions {
+    pub(crate) extensions: Arc<MarkdownExtensions>,
+    pub(crate) fidelity: SourceFidelity,
+    pub(crate) inline_atoms: Option<InlineAtomScanner>,
+}
+
 pub(crate) fn parse_document(
     source: &str,
-    extensions: Arc<MarkdownExtensions>,
+    options: ImportOptions,
 ) -> Result<EditorDocument, SharedString> {
+    let ImportOptions {
+        extensions,
+        fidelity,
+        inline_atoms,
+    } = options;
     let parsed = parse_markdown(source, extensions.clone())?;
     let mut doc = EditorDocument::empty(extensions);
+    doc.fidelity = fidelity;
+    doc.inline_atoms = inline_atoms.clone();
     let root = doc.root;
     // Drop the placeholder paragraph of the empty document.
     doc.detach(root, 0);
@@ -30,7 +45,7 @@ pub(crate) fn parse_document(
     collect_definitions(&parsed, &mut defs);
     let mut blocks = Vec::new();
     for node in parsed.iter() {
-        import_block(node, &defs, &mut blocks);
+        import_block(node, &defs, inline_atoms.as_ref(), &mut blocks);
     }
     for (ix, block) in blocks.into_iter().enumerate() {
         doc.attach(root, ix, block);
@@ -97,6 +112,28 @@ pub(crate) fn parse_document(
         inline.push(InlineText::plain(tail, TextMark::default()));
     }
     doc.revision = 0;
+    // Importing is not an edit: every parsed block still matches the source
+    // it came from, and normalization must not mark blocks dirty.
+    doc.block_revisions.clear();
+    // Only the opt-in fidelity mode needs the loaded text kept around. The
+    // canonical writer does not read it, so the default drops it.
+    if fidelity == SourceFidelity::PreserveUnedited {
+        let mut previous_end = 0;
+        let top: Vec<_> = doc.children(root).to_vec();
+        for id in top {
+            let Some(span) = doc.get(id).and_then(|entry| entry.span.clone()) else {
+                continue;
+            };
+            if span.start < previous_end || span.end > source.len() {
+                continue;
+            }
+            doc.origin_order
+                .push((id, previous_end..span.start, span.clone()));
+            previous_end = span.end;
+        }
+        doc.origin_tail = Some(source.get(previous_end..).unwrap_or_default().to_owned());
+        doc.origin = Some(source.to_owned());
+    }
     Ok(doc)
 }
 
@@ -104,36 +141,46 @@ fn leaf(kind: BlockKindData, content: BlockContent) -> DetachedBlock {
     DetachedBlock::leaf(kind, content)
 }
 
-fn import_children(nodes: &[BlockNode], defs: &Defs) -> Vec<DetachedBlock> {
+fn import_children(
+    nodes: &[BlockNode],
+    defs: &Defs,
+    scanner: Option<&InlineAtomScanner>,
+) -> Vec<DetachedBlock> {
     let mut out = Vec::new();
     for node in nodes {
-        import_block(node, defs, &mut out);
+        import_block(node, defs, scanner, &mut out);
     }
     out
 }
 
-pub(crate) fn import_block(node: &BlockNode, defs: &Defs, out: &mut Vec<DetachedBlock>) {
-    let block = match node {
+pub(crate) fn import_block(
+    node: &BlockNode,
+    defs: &Defs,
+    scanner: Option<&InlineAtomScanner>,
+    out: &mut Vec<DetachedBlock>,
+) {
+    let mut block = match node {
         // An HTML container: splice its children in place.
         BlockNode::Root { children, .. } => {
             for child in children {
-                import_block(child, defs, out);
+                import_block(child, defs, scanner, out);
             }
             return;
         }
         BlockNode::Paragraph(paragraph) => leaf(
             BlockKindData::Paragraph,
-            BlockContent::Inline(import_inline(paragraph, defs)),
+            BlockContent::Inline(import_inline(paragraph, defs, scanner)),
         ),
         BlockNode::Heading {
             level, children, ..
         } => leaf(
             BlockKindData::Heading { level: *level },
-            BlockContent::Inline(import_inline(children, defs)),
+            BlockContent::Inline(import_inline(children, defs, scanner)),
         ),
-        BlockNode::Blockquote { children, .. } => {
-            DetachedBlock::container(BlockKindData::Blockquote, import_children(children, defs))
-        }
+        BlockNode::Blockquote { children, .. } => DetachedBlock::container(
+            BlockKindData::Blockquote,
+            import_children(children, defs, scanner),
+        ),
         BlockNode::List {
             children,
             ordered,
@@ -144,7 +191,7 @@ pub(crate) fn import_block(node: &BlockNode, defs: &Defs, out: &mut Vec<Detached
                 ordered: *ordered,
                 start: *start,
             },
-            import_children(children, defs),
+            import_children(children, defs, scanner),
         ),
         BlockNode::ListItem {
             children,
@@ -152,7 +199,7 @@ pub(crate) fn import_block(node: &BlockNode, defs: &Defs, out: &mut Vec<Detached
             checked,
             ..
         } => {
-            let mut children = import_children(children, defs);
+            let mut children = import_children(children, defs, scanner);
             // A parsed bare marker is an editable empty item, not an empty
             // container to prune during normalization.
             if children.is_empty() {
@@ -189,7 +236,7 @@ pub(crate) fn import_block(node: &BlockNode, defs: &Defs, out: &mut Vec<Detached
                         row.map(|cell| {
                             leaf(
                                 BlockKindData::TableCell,
-                                BlockContent::Inline(import_inline(cell, defs)),
+                                BlockContent::Inline(import_inline(cell, defs, scanner)),
                             )
                         })
                         .collect(),
@@ -226,6 +273,7 @@ pub(crate) fn import_block(node: &BlockNode, defs: &Defs, out: &mut Vec<Detached
         ),
         BlockNode::Unknown | _ => leaf(BlockKindData::Unknown, BlockContent::Atom(AtomData::None)),
     };
+    block.span = node.span().map(|span| span.start..span.end);
     out.push(block);
 }
 
@@ -237,10 +285,14 @@ pub(crate) fn import_block(node: &BlockNode, defs: &Defs, out: &mut Vec<Detached
 /// identifier; they are resolved against the document's definitions so the
 /// canonical output is an inline link. Unresolved references (and footnote
 /// links) lose their link mark: documented lossiness.
-pub(crate) fn import_inline(paragraph: &Paragraph, defs: &Defs) -> InlineText {
+pub(crate) fn import_inline(
+    paragraph: &Paragraph,
+    defs: &Defs,
+    scanner: Option<&InlineAtomScanner>,
+) -> InlineText {
     let mut out = InlineText::new();
     for node in paragraph.children() {
-        out.push(import_inline_node(node));
+        out.push(import_inline_node(node, scanner));
     }
     let len = out.len();
     out.map_marks(0..len, |mark| match &mark.link {
@@ -289,7 +341,7 @@ pub(crate) fn collect_definitions(nodes: &[BlockNode], defs: &mut Defs) {
     }
 }
 
-fn import_inline_node(node: &InlineNode) -> InlineText {
+fn import_inline_node(node: &InlineNode, scanner: Option<&InlineAtomScanner>) -> InlineText {
     let merged_marks = || {
         let mut mark = TextMark::default();
         for (_, layer) in node.mark_runs() {
@@ -304,28 +356,56 @@ fn import_inline_node(node: &InlineNode) -> InlineText {
         return InlineText::atom(InlineAtom::Image(image.clone()), merged_marks());
     }
     let text: &str = node.text();
-    let mut cuts = vec![0, text.len()];
-    for (range, _) in node.mark_runs() {
-        cuts.push(range.start.min(text.len()));
-        cuts.push(range.end.min(text.len()));
+    let Some(scanner) = scanner else {
+        let mut out = InlineText::new();
+        push_plain_range(&mut out, node, text, 0..text.len());
+        return out;
+    };
+    let mut out = InlineText::new();
+    let mut cursor = 0;
+    for span in valid_spans(scanner, text) {
+        let range = span.range();
+        push_plain_range(&mut out, node, text, cursor..range.start);
+        out.push(InlineText::atom(
+            InlineAtom::Custom(span.into_node()),
+            covering_mark(node, range.start, range.end),
+        ));
+        cursor = range.end;
+    }
+    push_plain_range(&mut out, node, text, cursor..text.len());
+    out
+}
+
+/// Push `text[range]` as runs split at the node's mark boundaries.
+fn push_plain_range(out: &mut InlineText, node: &InlineNode, text: &str, range: Range<usize>) {
+    let mut cuts = vec![range.start, range.end];
+    for (marks, _) in node.mark_runs() {
+        cuts.push(marks.start.clamp(range.start, range.end));
+        cuts.push(marks.end.clamp(range.start, range.end));
     }
     cuts.sort_unstable();
     cuts.dedup();
-    let mut out = InlineText::new();
     for pair in cuts.windows(2) {
         let (lo, hi) = (pair[0], pair[1]);
         if lo >= hi || !text.is_char_boundary(lo) || !text.is_char_boundary(hi) {
             continue;
         }
-        let mut mark = TextMark::default();
-        for (range, layer) in node.mark_runs() {
-            if range.start <= lo && hi <= range.end {
-                mark.merge(layer.clone());
-            }
-        }
-        out.push(InlineText::plain(&text[lo..hi], mark));
+        out.push(InlineText::plain(
+            &text[lo..hi],
+            covering_mark(node, lo, hi),
+        ));
     }
-    out
+}
+
+/// The marks covering `lo..hi`, merged.
+fn covering_mark(node: &InlineNode, lo: usize, hi: usize) -> TextMark {
+    let mut mark = TextMark::default();
+    for (range, layer) in node.mark_runs() {
+        if range.start <= lo && hi <= range.end {
+            mark.merge(layer.clone());
+        }
+    }
+    mark
 }
 
 /// Footnotes and unsupported HTML are outside the editable block vocabulary. Keep their original

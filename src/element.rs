@@ -555,6 +555,7 @@ impl Element for EditorRoot {
                 geometries,
                 self.snapshot.leaves.clone(),
                 &self.snapshot.tables,
+                self.state.read(cx).model.revision(),
             );
             frame.content = Some(self.content_bounds.get());
             {
@@ -578,7 +579,11 @@ impl Element for EditorRoot {
                 let right = frame.content.map(|c| c.right());
                 frame.layout_tables(&shapes, pad, right);
             }
-            *self.state.read(cx).frame.borrow_mut() = frame;
+            {
+                let mut slot = self.state.read(cx).frame.borrow_mut();
+                slot.paints = slot.paints.wrapping_add(1);
+                *slot = frame;
+            }
             let mask = window.content_mask().bounds;
             let content = self.content_bounds.get();
             let cull = self.state.read(cx).cull.clone();
@@ -624,7 +629,9 @@ impl Element for EditorRoot {
         let collapsed = state.selection_ranges().is_empty();
         let marked = state.marked_range();
         let caret = state.model.caret();
-        let show_caret = state.show_caret(window, cx) && collapsed;
+        // A Vim-style block caret stays solid; only the thin line blinks.
+        let show_caret = (state.show_caret(window, cx) || state.block_caret()) && collapsed;
+        let block_caret = state.block_caret();
         let frame = state.frame.clone();
         let menu_line = state.table_menu.as_ref().map(|m| (m.table, m.line));
         let grips = state.table_grips_at(window.mouse_position());
@@ -768,14 +775,27 @@ impl Element for EditorRoot {
             );
             window.paint_quad(fill(underline, style.composition_underline()));
         }
-        if show_caret
-            && let Some(pos) = caret
-            && let Some(b) = frame.caret_bounds(pos, style.caret_width())
-        {
+        if show_caret && let Some(pos) = caret {
             // Whole device pixels, like the input caret: a 1px line at a
             // fractional x would blur over two pixels.
-            let b = crate::support::snap_caret_to_device_pixels(b, window.scale_factor());
-            window.paint_quad(fill(b, style.caret()));
+            if block_caret {
+                // A Vim-style hollow block (`[]`) around the character under
+                // the caret, instead of the thin line.
+                if let Some(b) = frame.block_caret_bounds(pos, style.caret_width()) {
+                    let b = crate::support::snap_caret_to_device_pixels(b, window.scale_factor());
+                    window.paint_quad(gpui::quad(
+                        b,
+                        px(1.5),
+                        Hsla::transparent_black(),
+                        px(1.5),
+                        style.caret(),
+                        gpui::BorderStyle::Solid,
+                    ));
+                }
+            } else if let Some(b) = frame.caret_bounds(pos, style.caret_width()) {
+                let b = crate::support::snap_caret_to_device_pixels(b, window.scale_factor());
+                window.paint_quad(fill(b, style.caret()));
+            }
         }
         drop(frame);
 
@@ -816,6 +836,11 @@ impl Element for EditorRoot {
             entity.update(cx, |state, cx| {
                 let focus = state.focus_handle.clone();
                 window.focus(&focus, cx);
+                // A host atom claims the click first, so its plugin can react
+                // without the editor moving the caret.
+                if state.follow_atom_at(event.position, cx) {
+                    return;
+                }
                 if secondary_modifier().is_subset_of(&event.modifiers)
                     && state.follow_link_at(event.position, cx)
                 {
