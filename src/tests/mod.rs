@@ -5,6 +5,7 @@ mod projection;
 mod props;
 mod repro;
 mod round_trip;
+mod source_exact;
 mod undo;
 mod view;
 
@@ -13,6 +14,31 @@ use gpui_kit::base::text::MarkdownExtensions;
 
 pub(super) fn model(source: &str) -> BlockEditorModel {
     BlockEditorModel::from_markdown(source, MarkdownExtensions::default()).unwrap()
+}
+
+/// A model parsed with explicit import options.
+pub(super) fn model_options(
+    source: &str,
+    extensions: MarkdownExtensions,
+    fidelity: SourceFidelity,
+) -> BlockEditorModel {
+    BlockEditorModel::from_markdown_with(
+        source,
+        crate::import::ImportOptions {
+            extensions: std::sync::Arc::new(crate::import::preserve_source_extensions(extensions)),
+            fidelity,
+        },
+    )
+    .unwrap()
+}
+
+/// A model that keeps the bytes of blocks an edit never touched.
+pub(super) fn preserving(source: &str) -> BlockEditorModel {
+    model_options(
+        source,
+        MarkdownExtensions::default(),
+        SourceFidelity::PreserveUnedited,
+    )
 }
 
 /// Caret at `offset` in the `ix`-th caret leaf.

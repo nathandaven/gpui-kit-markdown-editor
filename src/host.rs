@@ -47,6 +47,22 @@ pub enum CapturedRangeError {
     Edit(CommandError),
 }
 
+/// How [`BlockEditorModel::source`](crate::BlockEditorModel::source) turns the
+/// document back into Markdown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SourceFidelity {
+    /// Write every block with the canonical writer, so a save is the same
+    /// Markdown for the same document. This is the default.
+    #[default]
+    Canonical,
+    /// Copy each block an edit never touched from the text the document was
+    /// loaded from, and write only edited blocks canonically. Bytes the writer
+    /// would normalize, such as table padding, list markers and trailing
+    /// blank lines, survive a save. The source-offset mappings stay stable
+    /// while the document is unchanged.
+    PreserveUnedited,
+}
+
 impl BlockEditorModel {
     pub fn source_snapshot(&self) -> SourceSnapshot {
         let revision = self.revision();

@@ -13,7 +13,8 @@ use gpui::SharedString;
 use super::{
     command::CommandError,
     document::{DocumentRef, EditorDocument},
-    import::parse_document,
+    host::SourceFidelity,
+    import::{ImportOptions, parse_document},
     kind::BlockKind,
     marks::{MarkKind, MarkSet, MarkState},
     position::BlockPosition,
@@ -43,8 +44,22 @@ impl BlockEditorModel {
         source: &str,
         extensions: MarkdownExtensions,
     ) -> Result<Self, SharedString> {
-        let extensions = super::import::preserve_source_extensions(extensions);
-        let doc = parse_document(source, Arc::new(extensions))?;
+        Self::from_markdown_with(
+            source,
+            ImportOptions {
+                extensions: Arc::new(super::import::preserve_source_extensions(extensions)),
+                fidelity: SourceFidelity::Canonical,
+            },
+        )
+    }
+
+    /// Parse with explicit import options. The state builders use this to
+    /// pass the host's extensions and fidelity together.
+    pub(crate) fn from_markdown_with(
+        source: &str,
+        options: ImportOptions,
+    ) -> Result<Self, SharedString> {
+        let doc = parse_document(source, options)?;
         let selection = BlockSelection::caret(doc.first_caret());
         Ok(Self {
             doc,
@@ -62,12 +77,30 @@ impl BlockEditorModel {
     /// `UnknownBlock`), history cleared.
     pub fn set_source(&mut self, source: &str) -> Result<(), SharedString> {
         let revision = self.doc.revision;
-        self.doc = parse_document(source, self.doc.extensions.clone())?;
+        let options = ImportOptions {
+            extensions: self.doc.extensions.clone(),
+            fidelity: self.doc.fidelity,
+        };
+        self.doc = parse_document(source, options)?;
         self.doc.revision = revision + 1;
         self.selection = BlockSelection::caret(self.doc.first_caret());
         self.stored_marks = None;
         self.history.clear();
         Ok(())
+    }
+
+    /// How [`Self::source`] writes the document back.
+    ///
+    /// Reimports the current text, so call it before the document is edited.
+    /// Switching to [`SourceFidelity::PreserveUnedited`] after edits keeps
+    /// the canonical re-serialization as the origin, not the file bytes the
+    /// document first loaded.
+    pub fn set_fidelity(&mut self, fidelity: SourceFidelity) -> Result<(), SharedString> {
+        if self.doc.fidelity == fidelity {
+            return Ok(());
+        }
+        self.doc.fidelity = fidelity;
+        self.reimport()
     }
 
     /// The Markdown extensions used for parsing and rendering.
@@ -81,8 +114,12 @@ impl BlockEditorModel {
     /// Parse the current text again with the document's import options.
     fn reimport(&mut self) -> Result<(), SharedString> {
         let source = self.source();
+        let options = ImportOptions {
+            extensions: self.doc.extensions.clone(),
+            fidelity: self.doc.fidelity,
+        };
         let revision = self.doc.revision;
-        self.doc = parse_document(&source, self.doc.extensions.clone())?;
+        self.doc = parse_document(&source, options)?;
         self.doc.revision = revision + 1;
         self.selection = BlockSelection::caret(self.doc.first_caret());
         self.stored_marks = None;
@@ -92,7 +129,11 @@ impl BlockEditorModel {
         Ok(())
     }
 
-    /// The document as canonical Markdown.
+    /// The document as Markdown.
+    ///
+    /// With [`SourceFidelity::PreserveUnedited`], unedited blocks keep the
+    /// exact bytes they were loaded from and only blocks an edit touched go
+    /// through the writer. The default writes every block canonically.
     pub fn source(&self) -> String {
         self.source_snapshot().text().to_string()
     }
@@ -226,6 +267,10 @@ impl BlockEditorModel {
         self.selection = self.valid_or_start(entry.selection_before.clone());
         self.stored_marks = None;
         self.history.push_redo(entry);
+        if !self.history.can_undo() {
+            // Every edit is undone: the tree is back at the loaded source.
+            self.doc.origin_clean = true;
+        }
         true
     }
 
@@ -234,6 +279,7 @@ impl BlockEditorModel {
         let Some(entry) = self.history.pop_redo() else {
             return false;
         };
+        self.doc.origin_clean = false;
         if Transaction::replay(&entry.steps, &mut self.doc).is_err() {
             return false;
         }

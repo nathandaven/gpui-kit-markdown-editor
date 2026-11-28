@@ -22,8 +22,119 @@ pub(crate) fn editor_source_options() -> MarkdownSourceOptions {
     }
 }
 
+/// Serialize the document. With [`SourceFidelity::PreserveUnedited`], an
+/// unedited block is copied from the source it was loaded from, so only
+/// blocks an edit touched go through the canonical writer. Gaps between
+/// blocks, including blank lines and trailing whitespace, stay verbatim.
 pub(crate) fn serialize(doc: &EditorDocument) -> String {
-    block(doc, doc.root)
+    let Some(origin) = &doc.origin else {
+        return block(doc, doc.root);
+    };
+    let current: std::collections::HashSet<BlockId> =
+        doc.children(doc.root).iter().copied().collect();
+    let mut emitted = std::collections::HashSet::new();
+    let mut order = 0;
+    let mut previous_generic = false;
+    let mut out = String::new();
+    let top = doc.children(doc.root);
+    let last_original = top.iter().rposition(|id| {
+        doc.origin_order
+            .iter()
+            .any(|(original, _, _)| original == id)
+    });
+    for (index, id) in top.iter().copied().enumerate() {
+        let following_nonempty = top[index + 1..]
+            .iter()
+            .any(|other| !block(doc, *other).is_empty());
+        let span = doc.get(id).and_then(|entry| entry.span.clone());
+        let edited = !doc.origin_clean && doc.block_revisions.contains_key(&id);
+        // Skip original blocks that are removed or already emitted elsewhere
+        // (a move), so the next block in original order can match.
+        while let Some((original, _, _)) = doc.origin_order.get(order) {
+            if current.contains(original) && !emitted.contains(original) {
+                break;
+            }
+            order += 1;
+        }
+        let original =
+            doc.origin_order
+                .get(order)
+                .cloned()
+                .filter(|(original, prefix, original_span)| {
+                    *original == id
+                        && span.as_ref() == Some(original_span)
+                        && prefix.start <= prefix.end
+                        && prefix.end == original_span.start
+                        && original_span.end <= origin.len()
+                        && origin.is_char_boundary(prefix.start)
+                        && origin.is_char_boundary(prefix.end)
+                        && origin.is_char_boundary(original_span.start)
+                        && origin.is_char_boundary(original_span.end)
+                });
+        match original {
+            Some((_, prefix, span)) => {
+                if !out.is_empty() {
+                    if previous_generic || prefix.start == prefix.end {
+                        out.push_str("\n\n");
+                    } else {
+                        out.push_str(&origin[prefix.start..prefix.end]);
+                    }
+                }
+                if edited {
+                    out.push_str(&block(doc, id));
+                    // The AST span can own a trailing line ending the
+                    // canonical block text does not write.
+                    let source = &origin[span.start..span.end];
+                    let trimmed = source.trim_end_matches(['\r', '\n']);
+                    out.push_str(&source[trimmed.len()..]);
+                } else {
+                    out.push_str(&origin[span.start..span.end]);
+                }
+                emitted.insert(id);
+                order += 1;
+                previous_generic = false;
+            }
+            None => {
+                let text = block(doc, id);
+                // A trailing empty admission node is already covered by the
+                // source tail; writing both duplicates the line endings.
+                if text.is_empty()
+                    && !edited
+                    && doc
+                        .origin_tail
+                        .as_ref()
+                        .is_some_and(|tail| !tail.is_empty())
+                    && last_original.is_some_and(|last| index > last)
+                {
+                    continue;
+                }
+                if !text.is_empty() {
+                    if !out.is_empty() && !out.ends_with("\n\n") {
+                        if out.ends_with('\n') {
+                            out.push('\n');
+                        } else {
+                            out.push_str("\n\n");
+                        }
+                    }
+                    out.push_str(&text);
+                } else if !out.is_empty() && !out.ends_with("\n\n") {
+                    // An empty paragraph between two blocks is two blank
+                    // separators. A trailing one is a single separator; source
+                    // tail already covering it adds none.
+                    if following_nonempty {
+                        out.push_str("\n\n\n\n");
+                    } else {
+                        out.push_str("\n\n");
+                    }
+                }
+                previous_generic = true;
+            }
+        }
+    }
+    if let Some(tail) = &doc.origin_tail {
+        out.push_str(tail);
+    }
+    out
 }
 
 pub(crate) fn join_blocks(doc: &EditorDocument, ids: &[BlockId]) -> String {

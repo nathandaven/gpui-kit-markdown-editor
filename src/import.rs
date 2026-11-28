@@ -7,6 +7,7 @@ use gpui::SharedString;
 
 use super::{
     document::{AtomData, BlockContent, EditorDocument},
+    host::SourceFidelity,
     inline::{InlineAtom, InlineText},
     kind::BlockKindData,
     step::DetachedBlock,
@@ -17,12 +18,23 @@ use gpui_kit::base::text::{
     editor_host::{BlockNode, InlineNode, LinkMark, Paragraph, TextMark, parse_markdown},
 };
 
+/// What the importer parses with and how the document writes back.
+pub(crate) struct ImportOptions {
+    pub(crate) extensions: Arc<MarkdownExtensions>,
+    pub(crate) fidelity: SourceFidelity,
+}
+
 pub(crate) fn parse_document(
     source: &str,
-    extensions: Arc<MarkdownExtensions>,
+    options: ImportOptions,
 ) -> Result<EditorDocument, SharedString> {
+    let ImportOptions {
+        extensions,
+        fidelity,
+    } = options;
     let parsed = parse_markdown(source, extensions.clone())?;
     let mut doc = EditorDocument::empty(extensions);
+    doc.fidelity = fidelity;
     let root = doc.root;
     // Drop the placeholder paragraph of the empty document.
     doc.detach(root, 0);
@@ -97,6 +109,28 @@ pub(crate) fn parse_document(
         inline.push(InlineText::plain(tail, TextMark::default()));
     }
     doc.revision = 0;
+    // Importing is not an edit: every parsed block still matches the source
+    // it came from, and normalization must not mark blocks dirty.
+    doc.block_revisions.clear();
+    // Only the opt-in fidelity mode needs the loaded text kept around. The
+    // canonical writer does not read it, so the default drops it.
+    if fidelity == SourceFidelity::PreserveUnedited {
+        let mut previous_end = 0;
+        let top: Vec<_> = doc.children(root).to_vec();
+        for id in top {
+            let Some(span) = doc.get(id).and_then(|entry| entry.span.clone()) else {
+                continue;
+            };
+            if span.start < previous_end || span.end > source.len() {
+                continue;
+            }
+            doc.origin_order
+                .push((id, previous_end..span.start, span.clone()));
+            previous_end = span.end;
+        }
+        doc.origin_tail = Some(source.get(previous_end..).unwrap_or_default().to_owned());
+        doc.origin = Some(source.to_owned());
+    }
     Ok(doc)
 }
 
@@ -113,7 +147,7 @@ fn import_children(nodes: &[BlockNode], defs: &Defs) -> Vec<DetachedBlock> {
 }
 
 pub(crate) fn import_block(node: &BlockNode, defs: &Defs, out: &mut Vec<DetachedBlock>) {
-    let block = match node {
+    let mut block = match node {
         // An HTML container: splice its children in place.
         BlockNode::Root { children, .. } => {
             for child in children {
@@ -226,6 +260,7 @@ pub(crate) fn import_block(node: &BlockNode, defs: &Defs, out: &mut Vec<Detached
         ),
         BlockNode::Unknown | _ => leaf(BlockKindData::Unknown, BlockContent::Atom(AtomData::None)),
     };
+    block.span = node.span().map(|span| span.start..span.end);
     out.push(block);
 }
 

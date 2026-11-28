@@ -15,6 +15,8 @@ pub(crate) struct DetachedBlock {
     pub(crate) id: BlockId,
     pub(crate) kind: BlockKindData,
     pub(crate) content: DetachedContent,
+    /// Source range when the block came from a parsed document.
+    pub(crate) span: Option<Range<usize>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +33,7 @@ impl DetachedBlock {
             id: BlockId::next(),
             kind,
             content: DetachedContent::Leaf(content),
+            span: None,
         }
     }
 
@@ -39,6 +42,7 @@ impl DetachedBlock {
             id: BlockId::next(),
             kind,
             content: DetachedContent::Children(children),
+            span: None,
         }
     }
 
