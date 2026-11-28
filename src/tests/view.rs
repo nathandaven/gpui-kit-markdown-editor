@@ -4470,3 +4470,47 @@ fn closing_first_rules_leave_literal_punctuation(cx: &mut TestAppContext) {
     type_chars(cx, "*");
     assert_eq!(source(&editor, cx), "`a *b*`", "inside inline code");
 }
+
+#[gpui::test]
+fn rendered_lines_are_what_the_frame_paints(cx: &mut TestAppContext) {
+    let source = "# Title\n\nfirst paragraph\n\n| a | b |\n| --- | --- |\n| c | d |\n";
+    let (editor, cx) = open(cx, source);
+    let lines = editor.read_with(cx, |editor, _| editor.rendered_lines());
+    let texts: Vec<String> = lines
+        .iter()
+        .map(|line| source[line.source()].to_owned())
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["Title", "first paragraph", "a", "b", "c", "d"],
+        "a heading, a paragraph, and one line per table cell"
+    );
+    for line in &lines {
+        assert_eq!(
+            line.source().end - line.source().start,
+            line.native().end - line.native().start
+        );
+    }
+}
+
+#[gpui::test]
+fn a_wrapped_paragraph_is_one_line_per_painted_row(cx: &mut TestAppContext) {
+    let source = format!("# T\n\n{}\n", "alpha ".repeat(160));
+    let (editor, cx) = open(cx, &source);
+    let lines = editor.read_with(cx, |editor, _| editor.rendered_lines());
+    let paragraph: Vec<&crate::RenderedLine> = lines
+        .iter()
+        .filter(|line| source[line.source()].starts_with("alpha"))
+        .collect();
+    assert!(
+        paragraph.len() > 1,
+        "the paragraph wraps into several painted rows"
+    );
+    for (before, after) in paragraph.iter().zip(paragraph.iter().skip(1)) {
+        assert_eq!(
+            before.native().end,
+            after.native().start,
+            "rows tile the leaf"
+        );
+    }
+}
