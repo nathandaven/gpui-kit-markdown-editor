@@ -3,6 +3,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::{
+    atoms::InlineAtomScanner,
     host::SourceFidelity,
     id::BlockId,
     inline::InlineText,
@@ -53,6 +54,8 @@ pub(crate) struct EditorDocument {
     pub(crate) extensions: Arc<MarkdownExtensions>,
     /// How `source()` writes the document back.
     pub(crate) fidelity: SourceFidelity,
+    /// The scanner the importer runs over each text run, if the host set one.
+    pub(crate) inline_atoms: Option<InlineAtomScanner>,
     /// The source the document was loaded from. `None` until a source is
     /// parsed, and after a document is built only from edits.
     pub(crate) origin: Option<String>,
@@ -104,6 +107,7 @@ impl EditorDocument {
             structure_dirty: true,
             extensions,
             fidelity: SourceFidelity::Canonical,
+            inline_atoms: None,
             origin: None,
             origin_order: Vec::new(),
             origin_tail: None,

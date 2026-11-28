@@ -11,10 +11,13 @@ use gpui::{
 };
 
 use super::{
+    atoms::InlineAtomScanner,
     command::{CommandError, EditorCommand},
     editor::BlockEditorModel,
     frame::FrameLayout,
+    host::SourceFidelity,
     id::BlockId,
+    inline::InlineAtom,
     kind::BlockKind,
     marks::MarkKind,
     position::BlockPosition,
@@ -291,6 +294,13 @@ pub enum BlockEditorEvent {
     LinkClicked {
         url: SharedString,
     },
+    /// A click on a host atom from [`InlineAtomScanner`](crate::InlineAtomScanner):
+    /// its stable plugin name and the text it shows. The editor does not
+    /// interpret either.
+    AtomClicked {
+        name: SharedString,
+        text: SharedString,
+    },
     /// The link under the mouse changed (`None` when it left a link).
     LinkHovered {
         url: Option<SharedString>,
@@ -530,11 +540,8 @@ impl BlockEditorState {
     }
 
     /// Create an empty editor that parses and renders with the caller's
-    /// Markdown extensions.
-    ///
-    /// Pass the same extensions reading mode uses, so frontmatter, callouts,
-    /// math and other plugins round-trip. Prefer this over
-    /// [`Self::with_extensions`] when the extensions are known up front.
+    /// Markdown extensions. Pass the same extensions reading mode uses so
+    /// frontmatter, callouts, math, and other plugins round-trip.
     pub fn new_with_extensions(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -596,16 +603,6 @@ impl BlockEditorState {
             grip_hover: false,
             _subscriptions: subscriptions,
         }
-    }
-
-    /// Builder: the Markdown extensions used for parsing and rendering.
-    ///
-    /// Call this before [`Self::with_source`] so the loaded text is parsed
-    /// with them. Reimports the current text, which clears history.
-    pub fn with_extensions(mut self, extensions: MarkdownExtensions) -> Self {
-        let _ = self.model.set_extensions(extensions);
-        self.projection.invalidate();
-        self
     }
 
     pub fn with_submit_policy(mut self, policy: SubmitPolicy) -> Self {
@@ -704,6 +701,37 @@ impl BlockEditorState {
             })
     }
 
+    /// Builder: the Markdown extensions used for parsing and rendering.
+    ///
+    /// Call this before [`Self::with_source`]. Prefer
+    /// [`Self::new_with_extensions`] when the extensions are known up front.
+    pub fn with_extensions(mut self, extensions: MarkdownExtensions) -> Self {
+        let _ = self.model.set_extensions(extensions);
+        self.projection.invalidate();
+        self
+    }
+
+    /// Builder: keep the bytes of blocks an edit never touched.
+    ///
+    /// The default, [`SourceFidelity::Canonical`], writes every block with
+    /// the canonical writer. Call this before [`Self::with_source`] so the
+    /// text that gets kept is the text the document loaded.
+    pub fn with_source_fidelity(mut self, fidelity: SourceFidelity) -> Self {
+        let _ = self.model.set_fidelity(fidelity);
+        self.projection.invalidate();
+        self
+    }
+
+    /// Builder: scan each text run for host atoms.
+    ///
+    /// The scanner decides what the syntax is, so the editor stays free of
+    /// host-specific syntax. Call this before [`Self::with_source`].
+    pub fn with_inline_atoms(mut self, scanner: InlineAtomScanner) -> Self {
+        let _ = self.model.set_inline_atoms(Some(scanner));
+        self.projection.invalidate();
+        self
+    }
+
     /// Builder: initial Markdown.
     pub fn with_source(mut self, source: &str) -> Self {
         let _ = self.model.set_source(source);
@@ -727,7 +755,8 @@ impl BlockEditorState {
         self.model.source()
     }
 
-    /// Shared canonical source, materialized at most once per revision.
+    /// Shared source, materialized at most once per revision. Unedited
+    /// blocks keep their original bytes.
     pub fn source_snapshot(&self) -> super::SourceSnapshot {
         self.model.source_snapshot()
     }
@@ -836,6 +865,7 @@ impl BlockEditorState {
         self.reveal.set(true);
         cx.notify();
     }
+
     /// How many frames have been painted; changes on scroll and relayout even
     /// when the document revision did not, so a reader can rebuild anything
     /// derived from the visible lines.
@@ -1830,6 +1860,34 @@ impl BlockEditorState {
         Some((pos.block, range, url))
     }
 
+    /// The host atom under the window point `at`: its stable plugin name and
+    /// the text it shows.
+    pub(crate) fn atom_at(&self, at: Point<Pixels>) -> Option<(SharedString, SharedString)> {
+        let pos = {
+            let frame = self.frame.borrow();
+            let pos = frame.hit_test(at)?;
+            if !frame.leaf(pos.block)?.bounds().contains(&at) {
+                return None;
+            }
+            pos
+        };
+        let inline = self.model.doc.inline(pos.block)?;
+        // A click inside an atom reports its start, and a click on its right
+        // half reports its end, which is also the next run's start.
+        let atom = inline.pieces().find_map(|(range, _, atom)| {
+            (range.contains(&pos.offset) || (range.end == pos.offset && atom.is_some()))
+                .then_some(atom)
+                .flatten()
+        })?;
+        let InlineAtom::Custom(node) = atom else {
+            return None;
+        };
+        Some((
+            SharedString::from(node.name()),
+            SharedString::from(node.accessibility_name()),
+        ))
+    }
+
     /// The url of the link under the mouse, if any (D14 hover).
     pub fn hovered_link(&self) -> Option<&SharedString> {
         self.hovered_link.as_ref()
@@ -1838,7 +1896,9 @@ impl BlockEditorState {
     pub(crate) fn hover_at(&mut self, at: Point<Pixels>, secondary: bool, cx: &mut Context<Self>) {
         self.hover_table(at, cx);
         let url = self.link_at(at).map(|(_, _, url)| url);
-        let hand = self.task_checkbox_at(at).is_some() || (secondary && url.is_some());
+        let hand = self.task_checkbox_at(at).is_some()
+            || self.atom_at(at).is_some()
+            || (secondary && url.is_some());
         if hand != self.pointer_hand {
             self.pointer_hand = hand;
             cx.notify();
@@ -1856,6 +1916,18 @@ impl BlockEditorState {
         match self.link_at(at) {
             Some((_, _, url)) => {
                 cx.emit(BlockEditorEvent::LinkClicked { url });
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A click on a host atom: emit [`BlockEditorEvent::AtomClicked`].
+    /// Returns whether there was one.
+    pub(crate) fn follow_atom_at(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        match self.atom_at(at) {
+            Some((name, text)) => {
+                cx.emit(BlockEditorEvent::AtomClicked { name, text });
                 true
             }
             None => false,

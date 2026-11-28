@@ -4514,3 +4514,95 @@ fn a_wrapped_paragraph_is_one_line_per_painted_row(cx: &mut TestAppContext) {
         );
     }
 }
+
+#[gpui::test]
+fn caller_extensions_parse_and_render_a_block_plugin(cx: &mut TestAppContext) {
+    use gpui_kit::base::text::MarkdownExtensions;
+
+    cx.update(crate::init_for_tests);
+    let source = "---\ntitle: T\n---\n\nbody";
+    let (root, cx) = cx.add_window_view(|window, cx| {
+        Root(cx.new(|cx| {
+            BlockEditorState::new(window, cx)
+                .with_extensions(MarkdownExtensions::default().frontmatter())
+                .with_source_fidelity(crate::SourceFidelity::PreserveUnedited)
+                .with_source(source)
+        }))
+    });
+    let editor = root.read_with(cx, |root, _| root.0.clone());
+    cx.update(|window, cx| {
+        let focus = editor.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+    });
+    draw(cx);
+    assert_eq!(
+        source_text(&editor, cx),
+        source,
+        "frontmatter parses and writes back unchanged"
+    );
+    assert!(
+        !editor
+            .read_with(cx, |editor, _| editor.rendered_lines())
+            .is_empty(),
+        "the frame painted the frontmatter block"
+    );
+}
+
+#[gpui::test]
+fn a_host_scanner_atom_reports_its_name_and_text_when_clicked(cx: &mut TestAppContext) {
+    cx.update(crate::init_for_tests);
+    let (root, cx) = cx.add_window_view(|window, cx| {
+        Root(cx.new(|cx| {
+            BlockEditorState::new(window, cx)
+                .with_inline_atoms(super::mention_scanner())
+                .with_source("hi @nathan there")
+        }))
+    });
+    let editor = root.read_with(cx, |root, _| root.0.clone());
+    cx.update(|window, cx| {
+        let focus = editor.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+    });
+    draw(cx);
+    let log = event_log(&editor, cx);
+    let on = editor.read_with(cx, |e, _| {
+        let id = e.model.document().leaves().next().expect("a leaf").id();
+        let inline = e.model.doc.inline(id).expect("inline text");
+        let atom = inline
+            .pieces()
+            .find(|(_, _, atom)| {
+                matches!(atom, Some(crate::inline::InlineAtom::Custom(node)) if node.name() == "mention")
+            })
+            .expect("a mention atom")
+            .0
+            .clone();
+        let frame = e.frame.borrow();
+        let leaf = &frame.leaves[0];
+        (1..300)
+            .map(|dx| leaf.bounds().origin + gpui::point(px(dx as f32), leaf.line_height() / 2.))
+            .find(|at| atom.contains(&leaf.offset_at(*at)))
+            .expect("a point on the atom")
+    });
+    cx.simulate_click(on, Modifiers::none());
+    let clicked: Vec<_> = log
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            crate::BlockEditorEvent::AtomClicked { name, text } => {
+                Some((name.clone(), text.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        clicked,
+        vec![(
+            gpui::SharedString::from("mention"),
+            gpui::SharedString::from("@nathan")
+        )]
+    );
+}
+
+fn source_text(editor: &Entity<BlockEditorState>, cx: &VisualTestContext) -> String {
+    editor.read_with(cx, |e, _| e.source())
+}

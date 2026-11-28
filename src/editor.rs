@@ -11,6 +11,7 @@ static NEXT_EDITOR_OWNER: AtomicU64 = AtomicU64::new(1);
 use gpui::SharedString;
 
 use super::{
+    atoms::InlineAtomScanner,
     command::CommandError,
     document::{DocumentRef, EditorDocument},
     host::SourceFidelity,
@@ -50,12 +51,13 @@ impl BlockEditorModel {
             ImportOptions {
                 extensions: Arc::new(super::import::preserve_source_extensions(extensions)),
                 fidelity: SourceFidelity::Canonical,
+                inline_atoms: None,
             },
         )
     }
 
     /// Parse with explicit import options. The state builders use this to
-    /// pass the host's extensions and fidelity together.
+    /// pass the host's extensions, fidelity and atom scanner together.
     pub(crate) fn from_markdown_with(
         source: &str,
         options: ImportOptions,
@@ -81,6 +83,7 @@ impl BlockEditorModel {
         let options = ImportOptions {
             extensions: self.doc.extensions.clone(),
             fidelity: self.doc.fidelity,
+            inline_atoms: self.doc.inline_atoms.clone(),
         };
         self.doc = parse_document(source, options)?;
         self.doc.revision = revision + 1;
@@ -93,14 +96,24 @@ impl BlockEditorModel {
     /// How [`Self::source`] writes the document back.
     ///
     /// Reimports the current text, so call it before the document is edited.
-    /// Switching to [`SourceFidelity::PreserveUnedited`] after edits keeps
-    /// the canonical re-serialization as the origin, not the file bytes the
-    /// document first loaded.
+    /// [`BlockEditorState::with_source_fidelity`] documents the builder
+    /// order.
     pub fn set_fidelity(&mut self, fidelity: SourceFidelity) -> Result<(), SharedString> {
         if self.doc.fidelity == fidelity {
             return Ok(());
         }
         self.doc.fidelity = fidelity;
+        self.reimport()
+    }
+
+    /// The host scanner the importer runs over every text run.
+    ///
+    /// Reimports the current text, so call it before the document is edited.
+    pub fn set_inline_atoms(
+        &mut self,
+        scanner: Option<InlineAtomScanner>,
+    ) -> Result<(), SharedString> {
+        self.doc.inline_atoms = scanner;
         self.reimport()
     }
 
@@ -118,6 +131,7 @@ impl BlockEditorModel {
         let options = ImportOptions {
             extensions: self.doc.extensions.clone(),
             fidelity: self.doc.fidelity,
+            inline_atoms: self.doc.inline_atoms.clone(),
         };
         let revision = self.doc.revision;
         self.doc = parse_document(&source, options)?;

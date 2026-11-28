@@ -59,7 +59,7 @@ fn one_paragraph_edit_leaves_every_other_byte_identical() {
 #[test]
 fn caller_extensions_keep_frontmatter_and_math_unedited() {
     let extensions = MarkdownExtensions::default().frontmatter();
-    let mut editor = model_options(FIXTURE, extensions, SourceFidelity::PreserveUnedited);
+    let mut editor = model_options(FIXTURE, extensions, SourceFidelity::PreserveUnedited, None);
     let leaf = editor
         .document()
         .leaves()

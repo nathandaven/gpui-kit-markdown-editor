@@ -43,6 +43,7 @@
 // Resolve existing GPUI paths and macro expansions through the Kit facade.
 extern crate gpui_kit as gpui;
 
+mod atoms;
 mod command;
 mod cull;
 mod direct;
@@ -79,6 +80,7 @@ mod tests;
 pub mod component;
 mod toolbar;
 
+pub use atoms::{InlineAtomScanner, InlineAtomSpan};
 pub use command::{CommandError, EditorCommand};
 pub use document::{BlockRef, DocumentRef};
 pub use editor::BlockEditorModel;
