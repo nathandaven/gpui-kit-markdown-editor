@@ -16,8 +16,11 @@ and culling of off-screen blocks.
 ```toml
 [dependencies]
 gpui-kit = "0.11"
-gpui-kit-markdown-editor = "0.4.0"
+gpui-kit-markdown-editor = { git = "https://github.com/nathandaven/gpui-kit-markdown-editor" }
 ```
+
+The fork releases as 0.5.0 on top of upstream 0.4.1, and [PATCH.md](PATCH.md)
+lists what it changes.
 
 The library is imported as `markdown_editor`. The editor uses GPUI through
 gpui-kit, without a direct `gpui-pre` pin, so compatible gpui-kit updates
@@ -129,7 +132,7 @@ To select GPUI Fast, the editor's `gpui-fast` feature forwards to
 ```toml
 [dependencies]
 gpui-kit = "0.11"
-gpui-kit-markdown-editor = { version = "0.4.0", features = ["gpui-fast"] }
+gpui-kit-markdown-editor = { git = "https://github.com/nathandaven/gpui-kit-markdown-editor", features = ["gpui-fast"] }
 ```
 
 If your app already enables `gpui-fast` on gpui-kit, you can leave the
@@ -181,8 +184,7 @@ step (separate from plain Backspace/Delete); a line delete is its own.
   not exposed, and screen-reader behaviour is unverified.
 - Culling covers top-level blocks and long top-level lists; nested long lists
   and long tables are laid out in full.
-- No `source_offset` mapping, no pluggable input-rule registry, and events
-  carry no change summaries yet.
+- No pluggable input-rule registry, and events carry no change summaries yet.
 
 ## Build and run
 

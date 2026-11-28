@@ -47,6 +47,18 @@ pub enum CapturedRangeError {
     Edit(CommandError),
 }
 
+/// Why a source-offset range edit could not be applied.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum SourceEditError {
+    /// The range was reversed or did not map to a caret position.
+    InvalidRange,
+    /// The mapped range was not a valid text selection.
+    Selection(super::SelectionError),
+    /// The model rejected the replacement; the document is unchanged.
+    Edit(CommandError),
+}
+
 impl BlockEditorModel {
     pub fn source_snapshot(&self) -> SourceSnapshot {
         let revision = self.revision();

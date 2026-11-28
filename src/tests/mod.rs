@@ -4,8 +4,10 @@ mod projection;
 mod props;
 mod repro;
 mod round_trip;
+mod source_exact;
 mod undo;
 mod view;
+mod wikilinks;
 
 use super::*;
 use gpui_kit::base::text::MarkdownExtensions;

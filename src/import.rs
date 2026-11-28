@@ -1,19 +1,21 @@
 //! `markdown::parse` output (`BlockNode`) into the editor model.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use gpui::SharedString;
 
 use super::{
     document::{AtomData, BlockContent, EditorDocument},
+    embed,
     inline::{InlineAtom, InlineText},
     kind::BlockKindData,
+    link,
     step::DetachedBlock,
     transaction::TransactionBuilder,
+    wiki,
 };
 use gpui_kit::base::text::{
-    MarkdownExtensions,
+    MarkdownExtensions, MarkdownNode,
     editor_host::{BlockNode, InlineNode, LinkMark, Paragraph, TextMark, parse_markdown},
 };
 
@@ -97,6 +99,24 @@ pub(crate) fn parse_document(
         inline.push(InlineText::plain(tail, TextMark::default()));
     }
     doc.revision = 0;
+    // Importing is not an edit: every parsed block still matches the source
+    // it came from, and normalization must not mark blocks dirty.
+    doc.block_revisions.clear();
+    let mut previous_end = 0;
+    let top: Vec<_> = doc.children(root).to_vec();
+    for id in top {
+        let Some(span) = doc.get(id).and_then(|entry| entry.span.clone()) else {
+            continue;
+        };
+        if span.start < previous_end || span.end > source.len() {
+            continue;
+        }
+        doc.origin_order
+            .push((id, previous_end..span.start, span.clone()));
+        previous_end = span.end;
+    }
+    doc.origin_tail = Some(source.get(previous_end..).unwrap_or_default().to_owned());
+    doc.origin = Some(source.to_owned());
     Ok(doc)
 }
 
@@ -113,7 +133,7 @@ fn import_children(nodes: &[BlockNode], defs: &Defs) -> Vec<DetachedBlock> {
 }
 
 pub(crate) fn import_block(node: &BlockNode, defs: &Defs, out: &mut Vec<DetachedBlock>) {
-    let block = match node {
+    let mut block = match node {
         // An HTML container: splice its children in place.
         BlockNode::Root { children, .. } => {
             for child in children {
@@ -121,10 +141,17 @@ pub(crate) fn import_block(node: &BlockNode, defs: &Defs, out: &mut Vec<Detached
             }
             return;
         }
-        BlockNode::Paragraph(paragraph) => leaf(
-            BlockKindData::Paragraph,
-            BlockContent::Inline(import_inline(paragraph, defs)),
-        ),
+        BlockNode::Paragraph(paragraph) => {
+            let inline = import_inline(paragraph, defs);
+            if let Some(node) = lone_embed(&inline) {
+                leaf(
+                    BlockKindData::Custom,
+                    BlockContent::Atom(AtomData::Custom(node)),
+                )
+            } else {
+                leaf(BlockKindData::Paragraph, BlockContent::Inline(inline))
+            }
+        }
         BlockNode::Heading {
             level, children, ..
         } => leaf(
@@ -226,6 +253,7 @@ pub(crate) fn import_block(node: &BlockNode, defs: &Defs, out: &mut Vec<Detached
         ),
         BlockNode::Unknown | _ => leaf(BlockKindData::Unknown, BlockContent::Atom(AtomData::None)),
     };
+    block.span = node.span().map(|span| span.start..span.end);
     out.push(block);
 }
 
@@ -261,6 +289,60 @@ pub(crate) fn import_inline(paragraph: &Paragraph, defs: &Defs) -> InlineText {
         }
         _ => mark.clone(),
     });
+    link_atoms(out)
+}
+
+/// Replace runs of one Markdown link with one inline atom, so the host can
+/// draw its tooltip and external-link mark.
+fn link_atoms(inline: InlineText) -> InlineText {
+    let pieces: Vec<_> = inline
+        .pieces()
+        .map(|(range, marks, atom)| (range, marks.clone(), atom.cloned()))
+        .collect();
+    let text = inline.text();
+    let mut out = InlineText::new();
+    let mut ix = 0;
+    while ix < pieces.len() {
+        let (range, marks, atom) = &pieces[ix];
+        // A title keeps the link as a run: the atom has no place for it yet.
+        let link = marks
+            .link
+            .as_ref()
+            .filter(|link| link.title.is_none() && atom.is_none());
+        let Some(link) = link else {
+            match atom {
+                Some(atom) => out.push(InlineText::atom(atom.clone(), marks.clone())),
+                None => out.push(InlineText::plain(&text[range.clone()], marks.clone())),
+            }
+            ix += 1;
+            continue;
+        };
+        let url = link.url.clone();
+        let mut plain = marks.clone();
+        plain.link = None;
+        let mut end = range.end;
+        let mut end_ix = ix + 1;
+        while end_ix < pieces.len() {
+            let (range, marks, atom) = &pieces[end_ix];
+            let same =
+                atom.is_none() && marks.link.as_ref().is_some_and(|other| other.url == url) && {
+                    let mut other = marks.clone();
+                    other.link = None;
+                    other == plain
+                };
+            if !same {
+                break;
+            }
+            end = range.end;
+            end_ix += 1;
+        }
+        let label = &text[range.start..end];
+        out.push(InlineText::atom(
+            InlineAtom::Custom(link::node(&url, label)),
+            plain,
+        ));
+        ix = end_ix;
+    }
     out
 }
 
@@ -304,28 +386,99 @@ fn import_inline_node(node: &InlineNode) -> InlineText {
         return InlineText::atom(InlineAtom::Image(image.clone()), merged_marks());
     }
     let text: &str = node.text();
-    let mut cuts = vec![0, text.len()];
-    for (range, _) in node.mark_runs() {
-        cuts.push(range.start.min(text.len()));
-        cuts.push(range.end.min(text.len()));
+    let mut out = InlineText::new();
+    let mut cursor = 0;
+    // An embed is `![[...]]`, so its span owns the `[[...]]` inside it. Walk
+    // the embeds first and run the wiki scan only between them.
+    for span in embed::spans(text) {
+        push_wikilinks(&mut out, node, text, cursor..span.start);
+        let written = &text[span.start..span.end];
+        out.push(InlineText::atom(
+            InlineAtom::Custom(span.node(written)),
+            covering_mark(node, span.start, span.end),
+        ));
+        cursor = span.end;
+    }
+    push_wikilinks(&mut out, node, text, cursor..text.len());
+    out
+}
+
+/// The embed atom a paragraph holds when nothing else is on its line, as a
+/// block atom the host can draw at full width.
+fn lone_embed(inline: &InlineText) -> Option<MarkdownNode> {
+    let mut found = None;
+    for (range, _, atom) in inline.pieces() {
+        if atom.is_none() && inline.text()[range].trim().is_empty() {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        let Some(InlineAtom::Custom(node)) = atom else {
+            return None;
+        };
+        if node.name() != embed::EMBED_NAME {
+            return None;
+        }
+        let data = node.data::<embed::Embed>()?;
+        found = Some(
+            MarkdownNode::new(embed::EMBED_BLOCK_NAME, data.clone())
+                .text(node.as_text())
+                .markdown(node.as_markdown()),
+        );
+    }
+    found
+}
+
+/// Push the wiki links in `text[range]`, and the text around them.
+fn push_wikilinks(out: &mut InlineText, node: &InlineNode, text: &str, range: Range<usize>) {
+    let slice = text.get(range.clone()).unwrap_or_default();
+    let mut cursor = range.start;
+    for span in wiki::spans(slice) {
+        let start = range.start + span.start;
+        let end = range.start + span.end;
+        push_plain_range(out, node, text, cursor..start);
+        // The atom holds the whole written link, so a save keeps the brackets
+        // and the alias exactly as typed. The app registers the renderer.
+        out.push(InlineText::atom(
+            InlineAtom::Custom(span.node(&text[start..end])),
+            covering_mark(node, start, end),
+        ));
+        cursor = end;
+    }
+    push_plain_range(out, node, text, cursor..range.end);
+}
+
+/// Push `text[range]` as runs split at the node's mark boundaries.
+fn push_plain_range(out: &mut InlineText, node: &InlineNode, text: &str, range: Range<usize>) {
+    let mut cuts = vec![range.start, range.end];
+    for (marks, _) in node.mark_runs() {
+        cuts.push(marks.start.clamp(range.start, range.end));
+        cuts.push(marks.end.clamp(range.start, range.end));
     }
     cuts.sort_unstable();
     cuts.dedup();
-    let mut out = InlineText::new();
     for pair in cuts.windows(2) {
         let (lo, hi) = (pair[0], pair[1]);
         if lo >= hi || !text.is_char_boundary(lo) || !text.is_char_boundary(hi) {
             continue;
         }
-        let mut mark = TextMark::default();
-        for (range, layer) in node.mark_runs() {
-            if range.start <= lo && hi <= range.end {
-                mark.merge(layer.clone());
-            }
-        }
-        out.push(InlineText::plain(&text[lo..hi], mark));
+        out.push(InlineText::plain(
+            &text[lo..hi],
+            covering_mark(node, lo, hi),
+        ));
     }
-    out
+}
+
+/// The marks covering `lo..hi`, merged.
+fn covering_mark(node: &InlineNode, lo: usize, hi: usize) -> TextMark {
+    let mut mark = TextMark::default();
+    for (range, layer) in node.mark_runs() {
+        if range.start <= lo && hi <= range.end {
+            mark.merge(layer.clone());
+        }
+    }
+    mark
 }
 
 /// Footnotes and unsupported HTML are outside the editable block vocabulary. Keep their original

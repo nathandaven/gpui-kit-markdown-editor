@@ -13,18 +13,22 @@ use gpui::{
 use super::{
     command::{CommandError, EditorCommand},
     editor::BlockEditorModel,
+    embed,
     frame::FrameLayout,
     id::BlockId,
+    inline::{ATOM_CHAR, ATOM_LEN, InlineAtom, InlineText},
     kind::BlockKind,
+    link,
     marks::MarkKind,
     position::BlockPosition,
     projection::{ProjectionCache, Snapshot},
     selection::BlockSelection,
     style::BlockEditorStyle,
     transaction::EditOrigin,
+    wiki,
 };
 use crate::support::BlinkCursor;
-use gpui_kit::base::text::MarkdownExtensions;
+use gpui_kit::base::text::{MarkdownExtensions, editor_host::TextMark};
 
 pub(crate) const CONTEXT: &str = "BlockEditor";
 /// Side of the whole-table corner handle, in px.
@@ -291,6 +295,11 @@ pub enum BlockEditorEvent {
     LinkClicked {
         url: SharedString,
     },
+    /// A click on a wiki-link atom. The owner resolves the target and decides
+    /// what a missing one means.
+    WikilinkClicked {
+        target: SharedString,
+    },
     /// The link under the mouse changed (`None` when it left a link).
     LinkHovered {
         url: Option<SharedString>,
@@ -361,6 +370,112 @@ struct Marked {
     range: Range<usize>,
 }
 
+/// One line as the editor draws it: the source bytes on that line, and the
+/// offsets in the leaf's own text that they occupy.
+///
+/// A host that drives a flat buffer of what is on screen (a vim adapter, say)
+/// builds its lines from these, so a visual row is a real line with a caret
+/// position at each end.
+#[derive(Clone, Debug)]
+pub struct RenderedLine {
+    block: BlockId,
+    source: Range<usize>,
+    native: Range<usize>,
+    /// `(native, source)` pairs for a line whose Markdown markup makes the two
+    /// coordinates differ. Empty when the line is plain text.
+    map: Vec<(usize, usize)>,
+}
+
+impl RenderedLine {
+    /// The leaf the line is drawn from.
+    pub fn block(&self) -> BlockId {
+        self.block
+    }
+
+    /// The line's bytes in [`BlockEditorState::source`].
+    pub fn source(&self) -> Range<usize> {
+        self.source.clone()
+    }
+
+    /// The line's bytes in the leaf's own text.
+    pub fn native(&self) -> Range<usize> {
+        self.native.clone()
+    }
+
+    /// The leaf offset that byte `column` into the line's source text holds.
+    pub fn native_at(&self, column: usize) -> usize {
+        let column = column.min(self.source.len());
+        if self.map.is_empty() {
+            return self.native.start + column;
+        }
+        let at = self.source.start + column;
+        self.map
+            .iter()
+            .rev()
+            .find(|(_, source)| *source <= at)
+            .map(|(native, _)| *native)
+            .unwrap_or(self.native.start)
+    }
+
+    /// The byte column into the line's source text that holds leaf `native`.
+    pub fn column_for(&self, native: usize) -> usize {
+        if self.map.is_empty() {
+            return native
+                .saturating_sub(self.native.start)
+                .min(self.source.len());
+        }
+        self.map
+            .iter()
+            .rev()
+            .find(|(at, _)| *at <= native)
+            .map(|(_, source)| source.saturating_sub(self.source.start))
+            .unwrap_or(0)
+            .min(self.source.len())
+    }
+}
+
+/// Pair every native offset of one leaf with the source offset it came from.
+fn leaf_offset_map(
+    doc: &super::document::EditorDocument,
+    block: BlockId,
+    repr: &str,
+    start: usize,
+) -> Vec<(usize, usize)> {
+    match doc.get(block).map(|entry| &entry.content) {
+        Some(super::document::BlockContent::Inline(inline)) => {
+            super::serialize::inline_offset_map(inline, repr)
+                .into_iter()
+                .map(|(native, at)| (native, start + at))
+                .collect()
+        }
+        Some(super::document::BlockContent::Plain(code)) => {
+            // a fence's body starts on the line after its info string
+            let body = repr.find('\n').map_or(0, |ix| ix + 1);
+            (0..=code.len())
+                .filter(|native| code.is_char_boundary(*native))
+                .map(|native| (native, start + body + native))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The source range one line's native range covers, and whether the line is
+/// plain text that maps byte for byte.
+fn line_source_range(map: &[(usize, usize)], native: &Range<usize>) -> (Range<usize>, bool) {
+    let at = |offset: usize| {
+        map.iter()
+            .rev()
+            .find(|(native, _)| *native <= offset)
+            .map(|(_, source)| *source)
+            .unwrap_or(0)
+    };
+    let start = at(native.start);
+    let end = at(native.end).max(start);
+    let plain = end - start == native.end - native.start;
+    (start..end, plain)
+}
+
 pub struct BlockEditorState {
     /// Hidden by [`ToggleToolbar`] / [`Self::set_toolbar_hidden`].
     pub(crate) toolbar_hidden: bool,
@@ -403,6 +518,9 @@ pub struct BlockEditorState {
     pub(crate) table_hover: Vec<(BlockId, crate::TableLine)>,
     /// The pointer is on a table grip (grab cursor).
     pub(crate) grip_hover: bool,
+    /// Draw the caret as a hollow block around the character under it, the
+    /// way a Vim host in normal mode wants it, instead of a thin line.
+    block_caret: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -417,6 +535,17 @@ impl Focusable for BlockEditorState {
 impl BlockEditorState {
     /// Create an editor holding one empty paragraph.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_extensions(window, cx, MarkdownExtensions::default())
+    }
+
+    /// Create an empty editor that parses and renders with the caller's
+    /// Markdown extensions. Pass the same extensions reading mode uses so
+    /// frontmatter, callouts, math, and other plugins round-trip.
+    pub fn new_with_extensions(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        extensions: MarkdownExtensions,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         let blink_cursor = cx.new(|_| BlinkCursor::new());
         // Focus and blink wiring as in `InputBaseState::new_in_mode` (§7.1).
@@ -430,6 +559,8 @@ impl BlockEditorState {
                 this.blink_cursor.update(cx, |b, cx| b.stop(cx));
                 this.model.break_coalescing();
                 this.end_composition();
+                this.apply_completed_links(None, "", cx);
+                this.restore_lone_embeds(cx);
                 cx.emit(BlockEditorEvent::Blur);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -438,7 +569,7 @@ impl BlockEditorState {
                 }
             }),
         ];
-        let model = BlockEditorModel::from_markdown("", MarkdownExtensions::default())
+        let model = BlockEditorModel::from_markdown("", extensions)
             .unwrap_or_else(|_| unreachable!("empty source always parses"));
         Self {
             model,
@@ -467,6 +598,7 @@ impl BlockEditorState {
             input_rule_filter: None,
             hovered_link: None,
             pointer_hand: false,
+            block_caret: false,
             table_menu: None,
             table_hover: Vec::new(),
             grip_hover: false,
@@ -570,6 +702,18 @@ impl BlockEditorState {
             })
     }
 
+    /// Builder: the Markdown extensions used for parsing and rendering.
+    ///
+    /// Call this before [`Self::with_source`]. Prefer
+    /// [`Self::new_with_extensions`] when the extensions are known up front.
+    pub fn with_markdown_extensions(mut self, extensions: MarkdownExtensions) -> Self {
+        if let Ok(model) = BlockEditorModel::from_markdown("", extensions) {
+            self.model = model;
+        }
+        self.projection.invalidate();
+        self
+    }
+
     /// Builder: initial Markdown.
     pub fn with_source(mut self, source: &str) -> Self {
         let _ = self.model.set_source(source);
@@ -593,9 +737,56 @@ impl BlockEditorState {
         self.model.source()
     }
 
-    /// Shared canonical source, materialized at most once per revision.
+    /// Shared source, materialized at most once per revision. Unedited
+    /// blocks keep their original bytes.
     pub fn source_snapshot(&self) -> super::SourceSnapshot {
         self.model.source_snapshot()
+    }
+
+    /// The caret position at a byte offset into [`Self::source`].
+    pub fn position_at_source_offset(&self, offset: usize) -> Option<BlockPosition> {
+        self.model.position_at_source_offset(offset)
+    }
+
+    /// The byte offset into [`Self::source`] that holds `position`.
+    ///
+    /// The inverse of [`Self::position_at_source_offset`], for hosts that keep
+    /// a flat source buffer (a vim adapter, say) and need to read the caret
+    /// back as an offset.
+    pub fn source_offset_at_position(&self, position: BlockPosition) -> Option<usize> {
+        self.model.source_offset_at_position(position)
+    }
+
+    /// Source ranges of top-level blocks that have no caret positions inside
+    /// them (frontmatter, horizontal rules, custom blocks).
+    pub fn opaque_source_ranges(&self) -> Vec<std::ops::Range<usize>> {
+        self.model.opaque_source_ranges()
+    }
+
+    /// The top-level blocks as `(block, source range)` pairs, in document
+    /// order.
+    pub fn source_layout(&self) -> Vec<(BlockId, std::ops::Range<usize>)> {
+        self.model.source_layout()
+    }
+
+    /// Every caret-bearing leaf as `(block, source range)`, in document order.
+    pub fn source_leaf_layout(&self) -> Vec<(BlockId, std::ops::Range<usize>)> {
+        self.model.source_leaf_layout()
+    }
+
+    /// Replace a byte range of [`Self::source`] with plain Markdown text.
+    pub fn replace_source_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), super::SourceEditError> {
+        if self.readonly || self.marked.is_some() {
+            return Err(super::SourceEditError::InvalidRange);
+        }
+        self.model.replace_source_range(range, text)?;
+        self.after_edit(EditOrigin::Api, cx);
+        Ok(())
     }
 
     pub fn capture_caret(&self) -> Result<super::CapturedRange, super::CapturedRangeError> {
@@ -662,6 +853,338 @@ impl BlockEditorState {
         self.reveal.set(true);
         cx.notify();
     }
+
+    /// How many frames have been painted; changes on scroll and relayout even
+    /// when the document revision did not, so a reader can rebuild anything
+    /// derived from the visible lines.
+    pub fn frame_paints(&self) -> u64 {
+        self.frame.borrow().paints
+    }
+
+    /// Every line the editor draws, in document order: a soft-wrapped
+    /// paragraph yields one entry per wrapped row, a table row one entry per
+    /// cell, and a code fence one per line of its body.
+    ///
+    /// A host that keeps a flat buffer of what is on screen (a vim adapter,
+    /// say) builds its lines from these, so a line is a real line with a caret
+    /// position at each end. When the last frame was laid out from an older
+    /// revision than the document, the answer falls back to one line per leaf:
+    /// soft wraps and table cells are lost until the editor paints again, but
+    /// every line still names the leaf it belongs to.
+    pub fn rendered_lines(&self) -> Vec<RenderedLine> {
+        let (source, _) = super::serialize::serialize_with_layout(&self.model.doc);
+        let leaves: std::collections::HashMap<BlockId, Range<usize>> =
+            self.source_leaf_layout().into_iter().collect();
+        let frame = self.frame.borrow();
+        let current = frame.revision == self.model.revision();
+        let mut out = Vec::new();
+        if current {
+            for leaf in &frame.leaves {
+                let Some(range) = leaves.get(&leaf.info.block) else {
+                    continue;
+                };
+                let repr = source.get(range.clone()).unwrap_or_default();
+                let map = leaf_offset_map(&self.model.doc, leaf.info.block, repr, range.start);
+                for native in leaf.line_ranges() {
+                    out.push(self.rendered_line(leaf.info.block, native, &map));
+                }
+            }
+            // leaves the frame does not draw (code blocks such as frontmatter
+            // register no geometry) still get one line each, so a host can
+            // navigate into them
+            let drawn: std::collections::HashSet<BlockId> =
+                out.iter().map(|line| line.block()).collect();
+            for (block, range) in self.source_leaf_layout() {
+                if drawn.contains(&block) {
+                    continue;
+                }
+                let Some(len) = self.model.doc.leaf_len(block) else {
+                    continue;
+                };
+                // A leaf with no text that the frame does not paint draws no
+                // line, such as the empty block normalization leaves after a
+                // table.
+                if len == 0 {
+                    continue;
+                }
+                let repr = source.get(range.clone()).unwrap_or_default();
+                // an atom (frontmatter) has no text map, so one line over the
+                // whole block would collapse to an empty range at offset 0.
+                // Give it one line per source line and let the last one map
+                // to the atom's end, so a `k` from below lands on its bottom.
+                if matches!(
+                    self.model.doc.get(block).map(|entry| &entry.content),
+                    Some(super::document::BlockContent::Atom(_))
+                ) {
+                    out.extend(self.atom_lines(block, range.clone(), &source));
+                    continue;
+                }
+                let map = leaf_offset_map(&self.model.doc, block, repr, range.start);
+                out.push(self.rendered_line(block, 0..len, &map));
+            }
+            // top-level leaf blocks the leaf layout cannot locate (frontmatter)
+            // still get one line over their source range
+            for (block, range) in self.model.source_layout() {
+                if drawn.contains(&block) || out.iter().any(|line| line.block() == block) {
+                    continue;
+                }
+                let is_leaf = self
+                    .model
+                    .document()
+                    .block(block)
+                    .is_some_and(|b| b.text().is_some());
+                if !is_leaf {
+                    continue;
+                }
+                let len = self
+                    .model
+                    .doc
+                    .leaf_len(block)
+                    .unwrap_or(range.end - range.start);
+                if len == 0 {
+                    continue;
+                }
+                let repr = source.get(range.clone()).unwrap_or_default();
+                let map = leaf_offset_map(&self.model.doc, block, repr, range.start);
+                out.push(self.rendered_line(block, 0..len, &map));
+            }
+            out.sort_by_key(|line| line.source().start);
+        }
+        if !current {
+            out.clear();
+            for (block, range) in self.source_leaf_layout() {
+                let Some(len) = self.model.doc.leaf_len(block) else {
+                    continue;
+                };
+                let repr = source.get(range.clone()).unwrap_or_default();
+                let map = leaf_offset_map(&self.model.doc, block, repr, range.start);
+                out.push(self.rendered_line(block, 0..len, &map));
+            }
+        }
+        out
+    }
+
+    /// One rendered line per source line of a block the leaf layout cannot
+    /// map, such as frontmatter.
+    ///
+    /// An atom has two caret positions, its start and its end. The first
+    /// source line maps to the start and every later line to the end, so a
+    /// host that steps down into it from above lands on its bottom line.
+    fn atom_lines(&self, block: BlockId, range: Range<usize>, source: &str) -> Vec<RenderedLine> {
+        let mut out = Vec::new();
+        let mut start = range.start;
+        let mut first = true;
+        loop {
+            let end = source
+                .get(start..range.end)
+                .and_then(|text| text.find('\n'))
+                .map_or(range.end, |ix| start + ix);
+            let native = if first { 0..1 } else { 1..1 };
+            out.push(RenderedLine {
+                block,
+                source: start..end,
+                native,
+                map: Vec::new(),
+            });
+            first = false;
+            if end >= range.end {
+                break;
+            }
+            start = end + 1;
+        }
+        out
+    }
+
+    /// One line, from a leaf's native range and that leaf's offset map.
+    fn rendered_line(
+        &self,
+        block: BlockId,
+        native: Range<usize>,
+        map: &[(usize, usize)],
+    ) -> RenderedLine {
+        let (source, plain) = line_source_range(map, &native);
+        let inside = if plain {
+            Vec::new()
+        } else {
+            map.iter()
+                .filter(|(at, _)| *at >= native.start && *at <= native.end)
+                .map(|(at, source)| (at - native.start, *source))
+                .collect()
+        };
+        RenderedLine {
+            block,
+            source,
+            native,
+            map: inside,
+        }
+    }
+
+    /// Split the caret's block where the caret is, as Enter does, and answer
+    /// whether the document changed.
+    ///
+    /// A host that opens a line (a vim adapter's `o`/`O`) uses this so the new
+    /// line is a real block with a caret in it, not an escaped newline.
+    pub fn split_line(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.readonly || self.is_composing() {
+            return false;
+        }
+        let revision = self.model.revision();
+        self.newline(cx);
+        self.model.revision() != revision
+    }
+
+    /// The caret moved `rows` visual lines down (negative is up), keeping its
+    /// horizontal position, as a block position.
+    ///
+    /// Visual lines are the lines the blocks render as, so a wrapped
+    /// paragraph or a table row counts as the lines it occupies on screen,
+    /// not as its raw source line. A host with line-based motions (a vim
+    /// adapter, say) uses this so `j`/`k` follow what is on screen.
+    pub fn visual_motion(&self, rows: i32) -> Option<BlockPosition> {
+        let caret = self.model.caret()?;
+        let frame = self.frame.borrow();
+        let ix = *frame.index.get(&caret.block)?;
+        let leaf = &frame.leaves[ix];
+        let bounds = leaf.bounds();
+        let line = leaf.line_height();
+        if line <= Pixels::ZERO {
+            return Some(caret);
+        }
+        let point = leaf.caret_point(caret.offset);
+        // the caret's visual line within its leaf, so a wrapped paragraph
+        // moves line by line inside the same leaf
+        let line_ix = ((point.y - bounds.top()) / line).floor().max(0.);
+        let lines = (bounds.size.height / line).ceil().max(1.);
+        let target = line_ix + rows as f32;
+        if (0. ..lines).contains(&target) {
+            let y = bounds.top() + target * line + line / 2.;
+            return Some(BlockPosition::new(
+                caret.block,
+                leaf.offset_at(gpui::point(point.x, y)),
+            ));
+        }
+        // the motion crosses into the neighbouring leaf: take the leaf
+        // before/after this one, then the leaf sharing its visual band
+        // (a table row's cells are side by side) nearest to the caret's x
+        let leaves = &frame.leaves;
+        let last = leaves.len().checked_sub(1)?;
+        let jx = if rows > 0 {
+            (ix + 1).min(last)
+        } else {
+            ix.saturating_sub(1)
+        };
+        // The neighbouring frame leaf handles tables (cells share a visual
+        // band); the next caret-bearing leaf's edge handles blocks that have
+        // no leaf geometry of their own (a callout box). Take whichever is
+        // nearest in the motion direction.
+        let offset = self.model.source_offset_at_position(caret).unwrap_or(0);
+        // candidate edges: the next/prev caret-bearing leaf, and the
+        // next/prev top-level block (callout boxes have no locatable leaves
+        // of their own, but their block range is still a place to land)
+        let mut candidates: Vec<usize> = Vec::new();
+        for (_, range) in self.model.source_leaf_layout() {
+            if rows > 0 && range.start > offset {
+                candidates.push(range.start);
+            }
+            if rows < 0 && range.end < offset {
+                candidates.push(range.end);
+            }
+        }
+        for (_, range) in self.model.source_layout() {
+            if rows > 0 && range.start > offset {
+                candidates.push(range.start);
+            }
+            if rows < 0 && range.end < offset {
+                candidates.push(range.end);
+            }
+        }
+        // keep only the candidates that land strictly past the caret in
+        // document order (blank-line edges map back onto the caret's own
+        // block and would stick it), then take the nearest
+        let mut best: Option<BlockPosition> = None;
+        for edge in candidates {
+            let Some(pos) = self.model.position_at_source_offset(edge) else {
+                continue;
+            };
+            if pos.block == caret.block {
+                continue;
+            }
+            let after = self
+                .model
+                .doc
+                .cmp_positions(pos, caret)
+                .is_ok_and(|ord| ord != std::cmp::Ordering::Less);
+            let before = self
+                .model
+                .doc
+                .cmp_positions(pos, caret)
+                .is_ok_and(|ord| ord != std::cmp::Ordering::Greater);
+            let keep = if rows > 0 { after } else { before };
+            if !keep {
+                continue;
+            }
+            let nearer = match &best {
+                None => true,
+                Some(current) => {
+                    let ord = self
+                        .model
+                        .doc
+                        .cmp_positions(pos, *current)
+                        .unwrap_or(std::cmp::Ordering::Equal);
+                    if rows > 0 {
+                        ord == std::cmp::Ordering::Less
+                    } else {
+                        ord == std::cmp::Ordering::Greater
+                    }
+                }
+            };
+            if nearer {
+                best = Some(pos);
+            }
+        }
+        let edge = best.and_then(|pos| self.model.source_offset_at_position(pos));
+        let band = leaves[jx].bounds();
+        let y = if rows > 0 {
+            band.top() + line / 2.
+        } else {
+            band.bottom() - line / 2.
+        };
+        let x = point.x;
+        let candidate = leaves
+            .iter()
+            .filter(|leaf| {
+                let b = leaf.bounds();
+                b.top() < band.bottom() && b.bottom() > band.top()
+            })
+            .min_by_key(|leaf| {
+                let dx = leaf.bounds().center().x - x;
+                if dx < Pixels::ZERO { -dx } else { dx }
+            })?;
+        let band_pos =
+            BlockPosition::new(candidate.info.block, candidate.offset_at(gpui::point(x, y)));
+        let band_offset = self.model.source_offset_at_position(band_pos);
+        match (edge, band_offset) {
+            (Some(edge), Some(band_offset)) => {
+                let band_advances = if rows > 0 {
+                    band_offset > offset
+                } else {
+                    band_offset < offset
+                };
+                let edge_nearer = if rows > 0 {
+                    edge <= band_offset
+                } else {
+                    edge >= band_offset
+                };
+                if !band_advances || edge_nearer {
+                    self.model.position_at_source_offset(edge)
+                } else {
+                    Some(band_pos)
+                }
+            }
+            (Some(edge), None) => self.model.position_at_source_offset(edge),
+            (None, _) => Some(band_pos),
+        }
+    }
     /// Fence host callbacks on external owner changes without reparsing content.
     pub fn invalidate_captures(&mut self) {
         self.model.invalidate_captures();
@@ -718,6 +1241,20 @@ impl BlockEditorState {
     pub fn set_readonly(&mut self, readonly: bool, cx: &mut Context<Self>) {
         self.readonly = readonly;
         cx.notify();
+    }
+
+    /// Whether the caret paints as a hollow block (`[]`) around the character
+    /// under it instead of a thin line.
+    pub fn block_caret(&self) -> bool {
+        self.block_caret
+    }
+
+    /// Switch the caret between the thin line and the hollow Vim-style block.
+    pub fn set_block_caret(&mut self, block: bool, cx: &mut Context<Self>) {
+        if self.block_caret != block {
+            self.block_caret = block;
+            cx.notify();
+        }
     }
 
     /// Whether the optional toolbar is hidden. Only matters when the host
@@ -1477,15 +2014,54 @@ impl BlockEditorState {
         Some((pos.block, range, url))
     }
 
+    /// The link atom under the window point `at`: its written target, and
+    /// whether it is a wiki link rather than a Markdown link.
+    pub(crate) fn atom_link_at(&self, at: Point<Pixels>) -> Option<(SharedString, bool)> {
+        let pos = {
+            let frame = self.frame.borrow();
+            let pos = frame.hit_test(at)?;
+            if !frame.leaf(pos.block)?.bounds().contains(&at) {
+                return None;
+            }
+            pos
+        };
+        let inline = self.model.doc.inline(pos.block)?;
+        // A click inside an atom reports its start, a click on its right half
+        // reports its end, which is also the next run's start.
+        let atom = inline.pieces().find_map(|(range, _, atom)| {
+            (range.contains(&pos.offset) || (range.end == pos.offset && atom.is_some()))
+                .then_some(atom)
+                .flatten()
+        })?;
+        let InlineAtom::Custom(node) = atom else {
+            return None;
+        };
+        if node.name() == wiki::WIKILINK_NAME {
+            return node
+                .data::<wiki::Wikilink>()
+                .map(|link| (SharedString::from(link.target.clone()), true));
+        }
+        if node.name() == link::LINK_NAME {
+            return node
+                .data::<link::Link>()
+                .map(|link| (SharedString::from(link.url.clone()), false));
+        }
+        None
+    }
+
     /// The url of the link under the mouse, if any (D14 hover).
     pub fn hovered_link(&self) -> Option<&SharedString> {
         self.hovered_link.as_ref()
     }
 
-    pub(crate) fn hover_at(&mut self, at: Point<Pixels>, secondary: bool, cx: &mut Context<Self>) {
+    pub(crate) fn hover_at(&mut self, at: Point<Pixels>, _secondary: bool, cx: &mut Context<Self>) {
         self.hover_table(at, cx);
-        let url = self.link_at(at).map(|(_, _, url)| url);
-        let hand = self.task_checkbox_at(at).is_some() || (secondary && url.is_some());
+        let url = self
+            .link_at(at)
+            .map(|(_, _, url)| url)
+            .or_else(|| self.atom_link_at(at).map(|(target, _)| target));
+        let hand =
+            self.task_checkbox_at(at).is_some() || self.atom_link_at(at).is_some() || url.is_some();
         if hand != self.pointer_hand {
             self.pointer_hand = hand;
             cx.notify();
@@ -1509,6 +2085,26 @@ impl BlockEditorState {
         }
     }
 
+    /// A click on a link atom: emit the event its kind asks for.
+    /// Returns whether there was one.
+    pub(crate) fn follow_atom_link_at(
+        &mut self,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match self.atom_link_at(at) {
+            Some((target, true)) => {
+                cx.emit(BlockEditorEvent::WikilinkClicked { target });
+                true
+            }
+            Some((url, false)) => {
+                cx.emit(BlockEditorEvent::LinkClicked { url });
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The url of the link at the caret (or the selection start).
     pub fn link_at_caret(&self) -> Option<SharedString> {
         self.link_range_at_caret().map(|(_, _, url)| url)
@@ -1525,6 +2121,9 @@ impl BlockEditorState {
             }
             _ => return None,
         };
+        if let Some((range, _, link)) = self.link_atom_at(head) {
+            return Some((head.block, range, SharedString::from(link.url)));
+        }
         let inline = self.model.doc.inline(head.block)?;
         let mark = inline
             .mark_after(head.offset)
@@ -1541,6 +2140,23 @@ impl BlockEditorState {
         };
         let range = link_extent(inline, probe, &url)?;
         Some((head.block, range, url))
+    }
+
+    /// The Markdown link atom whose edge the caret touches.
+    fn link_atom_at(
+        &self,
+        head: BlockPosition,
+    ) -> Option<(std::ops::Range<usize>, TextMark, link::Link)> {
+        let inline = self.model.doc.inline(head.block)?;
+        let (range, marks, node) = inline.pieces().find_map(|(range, marks, atom)| {
+            let Some(InlineAtom::Custom(node)) = atom else {
+                return None;
+            };
+            let at_edge = range.start == head.offset || range.end == head.offset;
+            (at_edge && node.name() == link::LINK_NAME).then_some((range, marks, node))
+        })?;
+        let link = node.data::<link::Link>()?.clone();
+        Some((range, marks.clone(), link))
     }
 
     /// Cmd/Ctrl+K: ask the host for its link popover.
@@ -1560,6 +2176,38 @@ impl BlockEditorState {
     /// selection, or on the whole link at a collapsed caret. One undo step.
     pub fn set_link(&mut self, url: Option<&str>, cx: &mut Context<Self>) {
         if self.readonly {
+            return;
+        }
+        // A Markdown link loaded from source is one atom, so editing it
+        // replaces the atom instead of marking the text around it.
+        let atom = match &self.model.selection {
+            BlockSelection::Text { anchor, head } if anchor == head => self
+                .link_atom_at(*head)
+                .map(|(range, marks, link)| (*head, range, marks, link)),
+            _ => None,
+        };
+        if let Some((head, range, marks, existing)) = atom {
+            let insert = match url.map(str::trim).filter(|u| !u.is_empty()) {
+                Some(url) => super::inline::InlineText::atom(
+                    InlineAtom::Custom(link::node(url, &existing.text)),
+                    marks.clone(),
+                ),
+                None => {
+                    let mut plain = marks.clone();
+                    plain.link = None;
+                    super::inline::InlineText::plain(&existing.text, plain)
+                }
+            };
+            let caret = BlockPosition::new(head.block, range.start + insert.len());
+            self.model.break_coalescing();
+            let replaced = self
+                .model
+                .replace_inline(head.block, range, insert, caret, EditOrigin::Api)
+                .is_ok();
+            if replaced {
+                self.after_edit(EditOrigin::Api, cx);
+            }
+            self.model.break_coalescing();
             return;
         }
         let collapsed = matches!(
@@ -1658,6 +2306,11 @@ impl BlockEditorState {
             self.goal_x = None;
             let pos = self.model.doc.clamp(pos);
             self.move_to(pos, extend, cx);
+            if !extend {
+                // Clicking away from an expanded embed puts it back.
+                self.apply_completed_links(None, "", cx);
+                self.restore_lone_embeds(cx);
+            }
         }
     }
 
@@ -1946,10 +2599,16 @@ impl BlockEditorState {
 
     pub(crate) fn on_backspace(&mut self, _: &Backspace, _: &mut Window, cx: &mut Context<Self>) {
         self.end_composition();
+        if self.expand_link(false, cx) {
+            return;
+        }
         self.edit(EditOrigin::Backspace, |m| m.delete(false), cx);
     }
     pub(crate) fn on_delete(&mut self, _: &Delete, _: &mut Window, cx: &mut Context<Self>) {
         self.end_composition();
+        if self.expand_link(true, cx) {
+            return;
+        }
         self.edit(EditOrigin::DeleteForward, |m| m.delete(true), cx);
     }
     pub(crate) fn on_enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
@@ -2426,6 +3085,7 @@ impl BlockEditorState {
             },
             cx,
         );
+        self.apply_completed_links(None, "", cx);
     }
 
     /// Markdown input rules (design §5.3): `# `..`###### `, `- `/`* `/`+ `
@@ -2531,8 +3191,158 @@ impl BlockEditorState {
         self.after_edit(EditOrigin::InputRule(rule), cx);
     }
 
-    /// Link input rule: `[text](url)` typed, on the closing `)`, becomes
-    /// `text` with a link mark. One undo group: undo restores the source.
+    /// Turn every complete link in the caret leaf into an atom, wherever it
+    /// sits relative to the caret.
+    ///
+    /// The trigger rules fire on the delimiter that completes a link, but a
+    /// writer can fill in the front of one after typing the rest. This pass
+    /// catches that, and a paste, without waiting for the next delimiter.
+    fn apply_completed_links(
+        &mut self,
+        caret_before: Option<usize>,
+        inserted: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let delimiter = inserted
+            .chars()
+            .any(|ch| matches!(ch, '[' | ']' | '(' | ')' | '<' | '>' | '|'));
+        if !self.rule_on(RuleKind::Link) {
+            return;
+        }
+        let Some(caret) = self.model.caret() else {
+            return;
+        };
+        let Some(inline) = self.model.doc.inline(caret.block) else {
+            return;
+        };
+        let text = inline.text().to_string();
+        let block = caret.block;
+        enum Kind {
+            Wiki(wiki::Span),
+            Embed(embed::Span),
+            Link { text: String, url: String },
+            Autolink(String),
+        }
+        let mut spans: Vec<(Range<usize>, Kind)> = Vec::new();
+        for span in embed::spans(&text) {
+            spans.push((span.start..span.end, Kind::Embed(span)));
+        }
+        for span in wiki::spans(&text) {
+            spans.push((span.start..span.end, Kind::Wiki(span)));
+        }
+        for range in super::markdown_source::markdown_link_spans(&text) {
+            if let Some((label, url)) = split_markdown_link(&text[range.clone()]) {
+                spans.push((
+                    range,
+                    Kind::Link {
+                        text: label.to_owned(),
+                        url: url.to_owned(),
+                    },
+                ));
+            }
+        }
+        for range in autolink_spans(&text) {
+            spans.push((
+                range.clone(),
+                Kind::Autolink(text[range.start + 1..range.end - 1].to_owned()),
+            ));
+        }
+        spans.sort_by_key(|(range, _)| range.start);
+        let mut accepted: Vec<(Range<usize>, Kind)> = Vec::new();
+        for (range, kind) in spans {
+            if text[range.clone()].contains(ATOM_CHAR) {
+                continue;
+            }
+            if accepted
+                .iter()
+                .any(|(held, _)| held.start < range.end && range.start < held.end)
+            {
+                continue;
+            }
+            accepted.push((range, kind));
+        }
+        if accepted.is_empty() {
+            return;
+        }
+        // A lone embed belongs to the block, so it gets the full-width block
+        // renderer instead of the inline chip.
+        if accepted.len() == 1
+            && let (range, Kind::Embed(span)) = &accepted[0]
+        {
+            let lone = text[..range.start].trim().is_empty() && text[range.end..].trim().is_empty();
+            let inside = self
+                .model
+                .caret()
+                .is_some_and(|caret| caret.offset > range.start && caret.offset < range.end);
+            if lone && !(inside && !delimiter) {
+                let node = span.node(&text[range.clone()]);
+                if self.model.replace_with_block_atom(block, node) {
+                    self.after_edit(EditOrigin::InputRule("embed"), cx);
+                }
+                return;
+            }
+        }
+        let mut changed = false;
+        for (range, kind) in accepted.into_iter().rev() {
+            let Some(caret) = self.model.caret() else {
+                break;
+            };
+            // Do not swallow a link while the writer is still typing its
+            // label. A delimiter means the label is done; the URL part and an
+            // autolink carry no such ambiguity.
+            if caret.offset > range.start && caret.offset < range.end {
+                let in_url = match &kind {
+                    Kind::Autolink(_) => true,
+                    Kind::Link { .. } => text[range.clone()]
+                        .find("](")
+                        .is_some_and(|at| caret.offset >= range.start + at + 2),
+                    Kind::Wiki(_) | Kind::Embed(_) => false,
+                };
+                if !delimiter && !in_url {
+                    continue;
+                }
+            }
+            let node = match kind {
+                Kind::Wiki(span) => span.node(&text[range.clone()]),
+                Kind::Embed(span) => span.node(&text[range.clone()]),
+                Kind::Link { text, url } => link::node(&url, &text),
+                Kind::Autolink(target) => link::node(&target, &target),
+            };
+            let after = if caret.offset > range.end {
+                caret.offset - range.len() + ATOM_LEN
+            } else if caret.offset >= range.start {
+                // Completing a link from its front keeps the caret in front
+                // of the atom; completing the tail leaves it after.
+                if caret_before.is_some_and(|before| before <= range.start) {
+                    range.start
+                } else {
+                    range.start + ATOM_LEN
+                }
+            } else {
+                caret.offset
+            };
+            let atom = InlineText::atom(InlineAtom::Custom(node), TextMark::default());
+            if self
+                .model
+                .replace_inline(
+                    block,
+                    range,
+                    atom,
+                    BlockPosition::new(block, after),
+                    EditOrigin::InputRule("link"),
+                )
+                .is_ok()
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            self.after_edit(EditOrigin::InputRule("link"), cx);
+        }
+    }
+
+    /// Link input rule: `[text](url)` typed, on the closing `)`, becomes one
+    /// link atom. One undo group: undo restores the source.
     fn apply_link_rule(&mut self, cx: &mut Context<Self>) {
         let Some(caret) = self.model.caret() else {
             return;
@@ -2544,37 +3354,265 @@ impl BlockEditorState {
             return;
         };
         let block = caret.block;
-        let pos = |offset| BlockPosition::new(block, offset);
-        let text_end = start + 1 + text.len();
+        let end = caret.offset;
+        let atom = InlineText::atom(
+            InlineAtom::Custom(link::node(&url, &text)),
+            TextMark::default(),
+        );
+        let caret = BlockPosition::new(block, start + ATOM_LEN);
         self.model.break_coalescing();
-        self.model.history.begin_transaction();
-        // Drop "](url)" then "[".
-        let _ = self.model.set_selection(BlockSelection::Text {
-            anchor: pos(text_end),
-            head: pos(caret.offset),
-        });
-        let _ = self.model.delete(false);
-        let _ = self.model.set_selection(BlockSelection::Text {
-            anchor: pos(start),
-            head: pos(start + 1),
-        });
-        let _ = self.model.delete(false);
-        let end = start + text.len();
-        let _ = self.model.set_selection(BlockSelection::Text {
-            anchor: pos(start),
-            head: pos(end),
-        });
-        let _ = self.model.run(EditorCommand::ApplyMark(
-            super::marks::MarkChange::new().with_link(url, None),
-        ));
-        let _ = self.model.set_selection(BlockSelection::caret(pos(end)));
+        if self
+            .model
+            .replace_inline(
+                block,
+                start..end,
+                atom,
+                caret,
+                EditOrigin::InputRule("link"),
+            )
+            .is_ok()
+        {
+            self.after_edit(EditOrigin::InputRule("link"), cx);
+        }
+        self.model.break_coalescing();
         let after = super::marks::MarkChange::new()
-            .clear(super::marks::MarkKind::Link)
+            .clear(MarkKind::Link)
             .apply(&self.model.active_marks().0);
-        self.model.history.commit_transaction();
-        self.model.break_coalescing();
         self.model.stored_marks = Some(after);
-        self.after_edit(EditOrigin::InputRule("link"), cx);
+    }
+
+    /// Autolink input rule: `<https://example.com>` typed, on the closing
+    /// `>`, becomes a link over the URL with the brackets dropped.
+    fn apply_autolink_rule(&mut self, cx: &mut Context<Self>) {
+        let Some(caret) = self.model.caret() else {
+            return;
+        };
+        let Some(inline) = self.model.doc.inline(caret.block) else {
+            return;
+        };
+        let text = inline.text();
+        let Some(before) = text.get(..caret.offset).and_then(|t| t.strip_suffix('>')) else {
+            return;
+        };
+        let Some(open) = before.rfind('<') else {
+            return;
+        };
+        let target = &before[open + 1..];
+        if !is_autolink(target) {
+            return;
+        }
+        let block = caret.block;
+        let start = open;
+        let end = caret.offset;
+        let atom = InlineText::atom(
+            InlineAtom::Custom(link::node(target, target)),
+            TextMark::default(),
+        );
+        let caret = BlockPosition::new(block, start + ATOM_LEN);
+        self.model.break_coalescing();
+        if self
+            .model
+            .replace_inline(
+                block,
+                start..end,
+                atom,
+                caret,
+                EditOrigin::InputRule("autolink"),
+            )
+            .is_ok()
+        {
+            self.after_edit(EditOrigin::InputRule("autolink"), cx);
+        }
+        self.model.break_coalescing();
+        let after = super::marks::MarkChange::new()
+            .clear(MarkKind::Link)
+            .apply(&self.model.active_marks().0);
+        self.model.stored_marks = Some(after);
+    }
+
+    /// Wiki-link input rule: `[[target]]` typed, on the closing `]]`, becomes
+    /// one atom. One undo group: undo restores the literal brackets.
+    fn apply_wikilink_rule(&mut self, cx: &mut Context<Self>) {
+        let Some(caret) = self.model.caret() else {
+            return;
+        };
+        let Some(text) = self
+            .model
+            .doc
+            .inline(caret.block)
+            .map(|inline| inline.text().to_string())
+        else {
+            return;
+        };
+        let Some(span) = wiki::span_ending_at(&text, caret.offset) else {
+            return;
+        };
+        if text[span.start..span.end].contains(ATOM_CHAR) {
+            return;
+        }
+        let written = text[span.start..span.end].to_string();
+        let atom = InlineText::atom(InlineAtom::Custom(span.node(&written)), TextMark::default());
+        let block = caret.block;
+        let caret = BlockPosition::new(block, span.start + ATOM_LEN);
+        self.model.break_coalescing();
+        if self
+            .model
+            .replace_inline(
+                block,
+                span.start..span.end,
+                atom,
+                caret,
+                EditOrigin::InputRule("wikilink"),
+            )
+            .is_ok()
+        {
+            self.after_edit(EditOrigin::InputRule("wikilink"), cx);
+        }
+        self.model.break_coalescing();
+        self.model.stored_marks = None;
+    }
+
+    /// Backspace and Delete at a link put its Markdown source back instead of
+    /// deleting the link, so the writer can edit it as text. A link written by
+    /// this editor is an atom; a link mark left by another writer expands too.
+    fn expand_link(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        let BlockSelection::Text { anchor, head } = self.model.selection() else {
+            return false;
+        };
+        if anchor != head {
+            return false;
+        }
+        let head = *head;
+        let Some(inline) = self.model.doc.inline(head.block) else {
+            return false;
+        };
+        let found = inline
+            .pieces()
+            .find_map(|(range, marks, atom)| {
+                let at_edge = if forward {
+                    range.start == head.offset
+                } else {
+                    range.end == head.offset
+                };
+                if !at_edge {
+                    return None;
+                }
+                let Some(InlineAtom::Custom(node)) = atom else {
+                    return None;
+                };
+                if node.name() != wiki::WIKILINK_NAME
+                    && node.name() != link::LINK_NAME
+                    && node.name() != embed::EMBED_NAME
+                {
+                    return None;
+                }
+                let raw = if node.as_markdown().is_empty() {
+                    node.as_text().to_string()
+                } else {
+                    node.as_markdown().to_string()
+                };
+                Some((range.clone(), marks.clone(), raw))
+            })
+            .or_else(|| {
+                // A Markdown link is a link-marked run, not an atom.
+                let (range, marks) = inline.pieces().find_map(|(range, marks, _)| {
+                    let at_edge = if forward {
+                        range.start == head.offset
+                    } else {
+                        range.end == head.offset
+                    };
+                    (at_edge && marks.link.is_some()).then_some((range, marks))
+                })?;
+                let url = marks.link.as_ref()?.url.clone();
+                let span = link_extent(inline, range.start, &url)?;
+                let text = inline.text().get(span.clone())?;
+                if text.contains(ATOM_CHAR) {
+                    return None;
+                }
+                let mut plain = marks.clone();
+                plain.link = None;
+                let raw = if text == url.as_ref() && is_autolink(text) {
+                    format!("<{text}>")
+                } else {
+                    format!(
+                        "[{text}]({})",
+                        super::markdown_source::markdown_destination(&url)
+                    )
+                };
+                Some((span, plain, raw))
+            });
+        let Some((range, marks, raw)) = found else {
+            return false;
+        };
+        let block = head.block;
+        let caret = if forward {
+            range.start
+        } else {
+            range.start + raw.len()
+        };
+        let origin = if forward {
+            EditOrigin::DeleteForward
+        } else {
+            EditOrigin::Backspace
+        };
+        self.model.break_coalescing();
+        let expanded = self
+            .model
+            .replace_inline(
+                block,
+                range,
+                InlineText::plain(&raw, marks),
+                BlockPosition::new(block, caret),
+                origin,
+            )
+            .is_ok();
+        if expanded {
+            self.after_edit(origin, cx);
+        }
+        self.model.break_coalescing();
+        expanded
+    }
+
+    /// Put every lone embed in the document back into a block atom.
+    ///
+    /// Leaving an embed's line moves the caret to another leaf, so the
+    /// caret-only pass never sees it again. This walks every leaf.
+    fn restore_lone_embeds(&mut self, cx: &mut Context<Self>) {
+        let leaves: Vec<BlockId> = self.model.doc.leaves().to_vec();
+        let mut changed = false;
+        for block in leaves {
+            let Some(text) = self
+                .model
+                .doc
+                .inline(block)
+                .map(|inline| inline.text().to_string())
+            else {
+                continue;
+            };
+            let spans = embed::spans(&text);
+            let [span] = spans.as_slice() else {
+                continue;
+            };
+            if !text[..span.start].trim().is_empty() || !text[span.end..].trim().is_empty() {
+                continue;
+            }
+            let node = span.node(&text[span.start..span.end]);
+            if self.model.replace_with_block_atom(block, node) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.after_edit(EditOrigin::InputRule("embed"), cx);
+        }
+    }
+
+    /// Turn an embed that stands alone back into its written text.
+    pub(crate) fn expand_embed_block(&mut self, block: BlockId, cx: &mut Context<Self>) -> bool {
+        let changed = self.model.expand_block(block);
+        if changed {
+            self.after_edit(EditOrigin::InputRule("embed"), cx);
+        }
+        changed
     }
 
     /// Inline-mark input rules: a closing `` ` ``, `*`, `**` or `~~` typed
@@ -2796,6 +3834,7 @@ impl EntityInputHandler for BlockEditorState {
         }
         let composing = self.marked.is_some();
         self.select_marked_or(range16);
+        let caret_before = self.model.caret().map(|caret| caret.offset);
         let origin = if composing {
             EditOrigin::Ime
         } else {
@@ -2807,9 +3846,16 @@ impl EntityInputHandler for BlockEditorState {
             self.apply_input_rule(cx);
         } else if text.ends_with(['`', '*', '~']) && self.rule_on(RuleKind::InlineMarks) {
             self.apply_mark_rule(cx);
+        } else if text.ends_with(']') && self.rule_on(RuleKind::Link) {
+            self.apply_wikilink_rule(cx);
+        } else if text.ends_with('>') && self.rule_on(RuleKind::Link) {
+            self.apply_autolink_rule(cx);
         } else if text.ends_with(')') && self.rule_on(RuleKind::Link) {
             self.apply_link_rule(cx);
         }
+        // A link can complete anywhere in the leaf, not only by the character
+        // just typed: filling in the front or the middle counts too.
+        self.apply_completed_links(caret_before, text, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -2955,6 +4001,46 @@ fn link_rule(text: &str, caret: usize) -> Option<(usize, String, String)> {
         return None;
     }
     Some((open, label.to_string(), url.to_string()))
+}
+
+/// `[label](url)` split into its two written parts.
+fn split_markdown_link(source: &str) -> Option<(&str, &str)> {
+    let inner = source.strip_prefix('[')?;
+    let (label, rest) = inner.split_once("](")?;
+    let url = rest.strip_suffix(')')?;
+    (!label.is_empty() && !url.is_empty()).then_some((label, url))
+}
+
+/// Every `<...>` in `text` that spells an autolink.
+fn autolink_spans(text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while let Some(open) = text.get(index..).and_then(|rest| rest.find('<')) {
+        let start = index + open;
+        let Some(close) = text.get(start + 1..).and_then(|rest| rest.find('>')) else {
+            break;
+        };
+        let end = start + 1 + close + 1;
+        if is_autolink(&text[start + 1..end - 1]) {
+            out.push(start..end);
+        }
+        index = end;
+    }
+    out
+}
+
+/// Whether `<...>` spells an autolink: a URL with a known scheme, an email,
+/// or a bare web address such as `google.com`.
+fn is_autolink(target: &str) -> bool {
+    if target.contains(char::is_whitespace) {
+        return false;
+    }
+    match target.split_once(':') {
+        Some((scheme, rest)) => {
+            matches!(scheme, "http" | "https" | "mailto" | "ftp") && !rest.is_empty()
+        }
+        None => target.contains('@') || target.contains('.'),
+    }
 }
 
 /// The language of a typed code fence (```` ``` ```` plus an optional word).

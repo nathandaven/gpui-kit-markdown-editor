@@ -49,6 +49,7 @@ mod direct;
 mod document;
 mod editor;
 mod element;
+mod embed;
 mod frame;
 mod host;
 mod id;
@@ -56,6 +57,7 @@ mod import;
 mod inline;
 mod input_rule;
 mod kind;
+mod link;
 mod markdown_source;
 mod marks;
 mod order;
@@ -72,6 +74,7 @@ pub(crate) mod table;
 mod table_ui;
 mod transaction;
 mod undo;
+mod wiki;
 
 #[cfg(test)]
 mod tests;
@@ -83,12 +86,15 @@ pub use command::{CommandError, EditorCommand};
 pub use document::{BlockRef, DocumentRef};
 pub use editor::BlockEditorModel;
 pub use element::BlockEditor;
+pub use embed::{EMBED_BLOCK_NAME, EMBED_NAME, Embed};
 pub use gpui_kit::base::text::editor_host::ColumnAlign;
 pub use input_rule::InputRule;
 /// Shows or hides the optional toolbar. Unbound by default; bind it in the
 /// `"BlockEditor"` key context, e.g. `KeyBinding::new("cmd-shift-t", ToggleToolbar, Some("BlockEditor"))`.
 pub use state::ToggleToolbar;
-pub use state::{BlockEditorEvent, BlockEditorState, ClipboardPolicy, PasteRequest, SubmitPolicy};
+pub use state::{
+    BlockEditorEvent, BlockEditorState, ClipboardPolicy, PasteRequest, RenderedLine, SubmitPolicy,
+};
 pub use style::BlockEditorStyle;
 pub use table::{TableEdit, TableLine};
 pub use toolbar::EditorToolbar;
@@ -106,12 +112,14 @@ pub(crate) fn init_for_tests(cx: &mut gpui::App) {
 
 pub use id::BlockId;
 pub use kind::BlockKind;
+pub use link::{LINK_NAME, Link};
 pub use marks::{MarkChange, MarkKind, MarkSet, MarkState};
 pub use position::{Affinity, BlockPosition, PositionError};
 pub use selection::{BlockSelection, SelectionError};
 pub use transaction::{EditOrigin, Transaction};
+pub use wiki::{WIKILINK_NAME, Wikilink};
 
-pub use host::{CapturedRange, CapturedRangeError, SourceSnapshot};
+pub use host::{CapturedRange, CapturedRangeError, SourceEditError, SourceSnapshot};
 
 /// Whether image atoms may load resources while the editor presents them.
 /// `Placeholder` keeps the atomic document, source and selection but never

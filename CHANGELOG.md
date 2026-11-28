@@ -7,6 +7,22 @@ All notable changes to this crate are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-27
+
+### Added
+- `source()` keeps the source bytes of unedited blocks, so a save writes
+  loaded text back unchanged.
+- `BlockEditorState::new_with_extensions` and `with_markdown_extensions` take
+  the caller's `MarkdownExtensions`, so custom plugins parse and render.
+- `position_at_source_offset` and `replace_source_range` map between source
+  bytes and block positions.
+- `rendered_lines` and `frame_paints` expose the painted lines, including
+  soft-wrapped rows and table cells, with their source ranges.
+- `set_block_caret` draws a hollow block caret for normal-mode editing.
+- Wiki links, embeds, and Markdown links import as inline atoms
+  (`WIKILINK_NAME`, `EMBED_NAME`, `EMBED_BLOCK_NAME`, `LINK_NAME`), and a
+  wiki-link click emits `WikilinkClicked`.
+
 ## [0.4.1] - 2026-11-25
 
 ### Added

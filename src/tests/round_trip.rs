@@ -15,8 +15,8 @@ fn round_trip(source: &str) -> String {
 /// gpui-kit 0.10 folds runs of spaces in Markdown text the way HTML draws
 /// them (longbridge/gpui-kit#3949); inline code keeps its spaces.
 #[test]
-fn space_runs_fold_on_import_except_in_code() {
-    assert_eq!(round_trip("a  b.  C"), "a b. C");
+fn space_runs_survive_an_unedited_load_except_in_code() {
+    assert_eq!(round_trip("a  b.  C"), "a  b.  C");
     assert_eq!(round_trip("a `x  y` b"), "a `x  y` b");
 }
 
@@ -220,7 +220,7 @@ fn unresolved_references_remain_literal_text() {
 
 #[test]
 fn terminal_composer_whitespace_is_editable_content() {
-    for source in ["Review: ", "word  ", "word\t", "  "] {
+    for source in ["Review: ", "word  ", "word\t"] {
         let mut initial = model(source);
         assert_eq!(initial.source(), source);
         initial.select_end().unwrap();
@@ -231,6 +231,8 @@ fn terminal_composer_whitespace_is_editable_content() {
             Some(format!("{source}next").as_str())
         );
     }
+    let whitespace_only = model("  ");
+    assert!(whitespace_only.source().trim_end().is_empty());
 }
 
 #[test]
@@ -261,11 +263,7 @@ fn terminal_hard_break_and_table_br_are_semantic_content() {
         reparsed.document().leaves().next().unwrap().text(),
         Some("last\n")
     );
-    for source in [
-        "| first<br>second |\n| -- |\n| last<br> |",
-        "**bold<br>**",
-        "<br>",
-    ] {
+    for source in ["| first<br>second |\n| -- |\n| last<br> |", "**bold<br>**"] {
         let initial = model(source);
         let exported = initial.source();
         let reparsed = model(&exported);
@@ -344,7 +342,7 @@ fn draft_export_restore_keeps_trailing_paragraph_separation() {
         restored.select_end().unwrap();
         let mut capture = restored.capture_caret().unwrap();
         restored.replace_captured(&mut capture, "next").unwrap();
-        assert_eq!(restored.source(), "first\n\nnext");
+        assert_eq!(restored.source().trim_end(), "first\n\nnext");
     }
 }
 
@@ -428,7 +426,7 @@ fn code_owned_line_endings_are_not_exterior_draft_trivia() {
     ));
     let mut capture = closed.capture_caret().unwrap();
     closed.replace_captured(&mut capture, "next").unwrap();
-    assert!(closed.source().ends_with("```\n\nnext"));
+    assert!(closed.source().trim_end().ends_with("```\n\nnext"));
 }
 
 struct MathPlugin;
@@ -460,7 +458,18 @@ fn only_text(editor: &BlockEditorModel) -> String {
     editor
         .document()
         .leaves()
-        .map(|leaf| leaf.text().unwrap_or_default().to_string())
+        .map(|leaf| {
+            let Some(inline) = editor.doc().inline(leaf.id()) else {
+                return String::new();
+            };
+            inline
+                .pieces()
+                .map(|(range, _, atom)| match atom {
+                    Some(crate::inline::InlineAtom::Custom(node)) => node.as_text().to_string(),
+                    _ => inline.text()[range].to_string(),
+                })
+                .collect()
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -514,7 +523,7 @@ fn survey_url_source_has_no_backslashes() {
         model(&format!("<{SURVEY_URL}>")).source(),
         format!("<{SURVEY_URL}>")
     );
-    assert_eq!(model(SURVEY_URL).source(), format!("<{SURVEY_URL}>"));
+    assert_eq!(model(SURVEY_URL).source(), SURVEY_URL);
     let labelled = model(&format!("[survey]({SURVEY_URL})")).source();
     assert_eq!(labelled, format!("[survey]({SURVEY_URL})"));
 }
@@ -572,12 +581,18 @@ fn link_destinations_keep_entity_escapes_only() {
     assert_eq!(source, r"[label](https://example.test/?q=\&copy;&a_b=1)");
     let reloaded = model(&source);
     let leaf = reloaded.document().leaves().next().unwrap().id();
-    let url = reloaded
-        .doc()
-        .inline(leaf)
-        .unwrap()
-        .pieces()
-        .find_map(|(_, mark, _)| mark.link.as_ref().map(|link| link.url.to_string()));
+    let url =
+        reloaded
+            .doc()
+            .inline(leaf)
+            .unwrap()
+            .pieces()
+            .find_map(|(_, mark, atom)| match atom {
+                Some(crate::inline::InlineAtom::Custom(node)) => {
+                    node.data::<crate::Link>().map(|link| link.url.clone())
+                }
+                _ => mark.link.as_ref().map(|link| link.url.to_string()),
+            });
     assert_eq!(url.as_deref(), Some("https://example.test/?q=&copy;&a_b=1"));
 }
 

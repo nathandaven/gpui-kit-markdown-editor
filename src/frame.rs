@@ -19,8 +19,12 @@ pub(crate) fn into_frame(
     mut geometries: HashMap<u64, LeafGeometry>,
     leaves: Rc<Vec<LeafInfo>>,
     tables: &[(BlockId, Vec<BlockId>)],
+    revision: u64,
 ) -> FrameLayout {
-    let mut frame = FrameLayout::default();
+    let mut frame = FrameLayout {
+        revision,
+        ..FrameLayout::default()
+    };
     for (table, cells) in tables {
         let bounds = cells
             .iter()
@@ -97,11 +101,44 @@ impl LeafGeom {
     pub(crate) fn atom_at(&self, at: Point<Pixels>) -> Option<Range<usize>> {
         self.geometry.atom_at(at)
     }
+
+    /// One range of native leaf offsets per visual row the text was laid out
+    /// in: a soft-wrapped paragraph yields one range per wrapped row, and a
+    /// table cell yields the rows of its own text box. The ranges cover the
+    /// leaf in order, with no gap and no overlap.
+    pub(crate) fn line_ranges(&self) -> Vec<Range<usize>> {
+        let len = self.info.len;
+        let line = self.line_height();
+        let bounds = self.bounds();
+        if self.info.atomic || line <= Pixels::ZERO || bounds.size.height <= Pixels::ZERO {
+            return std::iter::once(0..len).collect();
+        }
+        let rows = (bounds.size.height / line).ceil().max(1.) as usize;
+        let left = bounds.left() - px(1.);
+        let mut starts = vec![0];
+        for row in 1..rows {
+            let y = bounds.top() + row as f32 * line + line / 2.;
+            let start = self.offset_at(point(left, y)).min(len);
+            // a row whose start rounds onto the previous one is the same
+            // visual line, and the row past the text holds no offsets
+            if start > *starts.last().unwrap_or(&0) && start < len {
+                starts.push(start);
+            }
+        }
+        starts.push(len);
+        starts.windows(2).map(|pair| pair[0]..pair[1]).collect()
+    }
 }
 
 /// The last complete frame's leaf geometry, in document order.
 #[derive(Default)]
 pub(crate) struct FrameLayout {
+    /// The document revision the geometry was laid out from, so a reader can
+    /// tell a current frame from one an edit has outdated.
+    pub(crate) revision: u64,
+    /// Bumped on every paint, so a reader can tell when scrolling or relayout
+    /// changed which leaves are visible even though the document did not.
+    pub(crate) paints: u64,
     pub(crate) leaves: Vec<LeafGeom>,
     pub(crate) index: HashMap<BlockId, usize>,
     /// Table bounds (union of its cells), for node selection by click.
@@ -126,6 +163,23 @@ impl FrameLayout {
         let mut origin = leaf.caret_point(pos.offset);
         // GPUI centres the glyphs in the line box: so does the caret.
         origin.y += (line - h) / 2.;
+        Some(Bounds::new(origin, size(width, h)))
+    }
+
+    /// Bounds of the character cell at `pos`, for a hollow block caret: as
+    /// wide as the glyph under the caret (at least `min_width`), at caret
+    /// height, centred in the line box like [`Self::caret_bounds`].
+    pub(crate) fn block_caret_bounds(
+        &self,
+        pos: BlockPosition,
+        min_width: Pixels,
+    ) -> Option<Bounds<Pixels>> {
+        let leaf = self.leaf(pos.block)?;
+        let (line, h) = (leaf.line_height(), leaf.caret_height());
+        let mut origin = leaf.caret_point(pos.offset);
+        origin.y += (line - h) / 2.;
+        let next = leaf.caret_point(pos.offset + 1);
+        let width = (next.x - origin.x).max(min_width);
         Some(Bounds::new(origin, size(width, h)))
     }
 

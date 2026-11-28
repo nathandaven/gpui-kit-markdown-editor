@@ -6,8 +6,12 @@
 //! copy-as-source, with the options the editor needs always on. It is kept
 //! here so the host API of gpui-kit stays small.
 
+use std::ops::Range;
+
 use gpui::Hsla;
 use gpui_kit::base::text::editor_host::TextMark;
+
+use super::{embed, wiki};
 
 /// Delimiter-safe shared writer seam for links, references and images.
 pub(crate) fn markdown_destination(value: &str) -> String {
@@ -108,9 +112,36 @@ impl MarkdownSource {
         }
         let mut escaped = String::with_capacity(text.len());
         let mut urls = url_spans(text).into_iter().peekable();
+        let mut wikis = wiki::spans(text).into_iter().peekable();
+        let mut embeds = embed::spans(text).into_iter().peekable();
+        let mut links = markdown_link_spans(text).into_iter().peekable();
         let mut prev: Option<char> = None;
         let mut ix = 0;
         while ix < text.len() {
+            // Wiki brackets are syntax, and escaping the first `[` would turn
+            // the link back into literal text.
+            if let Some(span) = embeds.next_if(|span| span.start == ix) {
+                let source = &text[span.start..span.end];
+                escaped.push_str(source);
+                prev = source.chars().last();
+                ix = span.end;
+                continue;
+            }
+            if let Some(span) = wikis.next_if(|span| span.start == ix) {
+                let source = &text[span.start..span.end];
+                escaped.push_str(source);
+                prev = source.chars().last();
+                ix = span.end;
+                continue;
+            }
+            // An expanded Markdown link is syntax again, not literal brackets.
+            if let Some(span) = links.next_if(|span| span.start == ix) {
+                let source = &text[span.start..span.end];
+                escaped.push_str(source);
+                prev = source.chars().last();
+                ix = span.end;
+                continue;
+            }
             // A bare URL is written as is: the GFM autolink literal it parses
             // back to is the same text, and escapes would be pasted into it.
             if let Some(url) = urls.next_if(|url| url.range.start == ix) {
@@ -408,6 +439,38 @@ fn wrap_with_mark(text: &str, mark: &TextMark) -> String {
             ),
             None => format!("[{}]({})", out, markdown_destination(&link.url)),
         };
+    }
+    out
+}
+
+/// The `[text](url)` spans a writer must keep verbatim, so an expanded link
+/// does not turn into escaped brackets.
+pub(crate) fn markdown_link_spans(text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while let Some(open) = text.get(index..).and_then(|rest| rest.find('[')) {
+        let start = index + open;
+        let Some(close) = text.get(start + 1..).and_then(|rest| rest.find(']')) else {
+            break;
+        };
+        let text_end = start + 1 + close;
+        let after = text.get(text_end + 1..).unwrap_or_default();
+        let Some(after) = after.strip_prefix('(') else {
+            index = start + 1;
+            continue;
+        };
+        let Some(paren) = after.find(')') else {
+            index = start + 1;
+            continue;
+        };
+        let end = text_end + 1 + 1 + paren + 1;
+        let label = &text[start + 1..text_end];
+        if label.is_empty() || label.contains(['\n', '\r']) {
+            index = start + 1;
+            continue;
+        }
+        out.push(start..end);
+        index = end;
     }
     out
 }

@@ -439,7 +439,8 @@ mod tests {
     #[gpui::test]
     fn cmd_k_opens_the_link_bar_filled_with_the_url_and_apply_sets_it(cx: &mut TestAppContext) {
         let (story, cx) = open(cx, "see [site](https://a.example) end");
-        caret_in_leaf(&story, cx, 0, 5);
+        // The link is one atom, so the caret sits at its trailing edge.
+        caret_in_leaf(&story, cx, 0, 7);
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-k"
         } else {

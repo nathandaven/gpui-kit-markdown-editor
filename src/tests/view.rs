@@ -1760,7 +1760,8 @@ fn d13_default_block_and_link_rules(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn d13_each_rule_is_one_undo_step(cx: &mut TestAppContext) {
-    for (typed, literal) in [("[x] ", "\\[x\\]"), ("> ", "\\>"), ("[a](u)", "\\[a\\](u)")] {
+    // The link source stays readable: the writer keeps `[a](u)` as written.
+    for (typed, literal) in [("[x] ", "\\[x\\]"), ("> ", "\\>"), ("[a](u)", "[a](u)")] {
         let (editor, cx) = open(cx, "Start");
         caret_at(&editor, cx, 0, 5);
         keys(cx, "end enter");
@@ -1813,7 +1814,8 @@ fn d14_task_and_link_round_trip(cx: &mut TestAppContext) {
     }
     // D15: an unmodelled construct stays literal text and is escaped on save.
     let (editor, cx) = open(cx, "> [x] not a task");
-    assert_eq!(source(&editor, cx).trim_end(), "> \\[x\\] not a task");
+    // An unedited block keeps its source bytes, so the literal brackets stay.
+    assert_eq!(source(&editor, cx).trim_end(), "> [x] not a task");
     {}
 }
 
@@ -1846,6 +1848,156 @@ fn first_line_point(
 }
 
 #[gpui::test]
+fn typing_an_autolink_makes_a_link(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "");
+    type_chars(cx, "go <https://x.dev>");
+    assert_eq!(source(&editor, cx), "go <https://x.dev>");
+    assert_eq!(leaf_text(&editor, cx, 0), format!("go {}", '\u{FFFC}'));
+    caret_at(&editor, cx, 0, 6);
+    keys(cx, "backspace");
+    assert_eq!(leaf_text(&editor, cx, 0), "go <https://x.dev>");
+}
+
+#[gpui::test]
+fn a_lone_embed_typed_on_its_line_is_a_block(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "");
+    type_chars(cx, "![[plan]]");
+    assert_eq!(source(&editor, cx), "![[plan]]");
+    let kind = editor.read_with(cx, |e, _| {
+        e.model.document().leaves().next().expect("a leaf").kind()
+    });
+    assert_eq!(kind, crate::BlockKind::Custom);
+}
+
+#[gpui::test]
+fn an_expanded_embed_goes_back_to_a_block(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "![[plan]]");
+    let block = editor.read_with(cx, |e, _| {
+        e.model.document().leaves().next().expect("a leaf").id()
+    });
+    editor.update(cx, |editor, cx| {
+        assert!(editor.expand_embed_block(block, cx));
+    });
+    assert_eq!(source(&editor, cx), "![[plan]]");
+    type_text(cx, " ");
+    assert_eq!(source(&editor, cx), "![[plan]]");
+    let kind = editor.read_with(cx, |e, _| {
+        e.model.document().leaves().next().expect("a leaf").kind()
+    });
+    assert_eq!(kind, crate::BlockKind::Custom);
+}
+
+#[gpui::test]
+fn filling_in_the_front_of_a_link_builds_it(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "");
+    type_chars(cx, "google](google.com)");
+    caret_at(&editor, cx, 0, 0);
+    type_text(cx, "[");
+    assert_eq!(source(&editor, cx), "[google](google.com)");
+    assert_eq!(leaf_text(&editor, cx, 0), "\u{FFFC}");
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.model.caret().expect("a caret").offset),
+        0,
+        "the caret stays where the front was completed"
+    );
+}
+
+#[gpui::test]
+fn filling_in_the_middle_of_a_link_builds_it(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "[google.com](google.com) tail");
+    caret_at(&editor, cx, 0, 3);
+    keys(cx, "backspace");
+    caret_at(&editor, cx, 0, 14);
+    type_text(cx, "x");
+    assert_eq!(source(&editor, cx), "[google.com](gxoogle.com) tail");
+    assert_eq!(leaf_text(&editor, cx, 0), format!("{} tail", '\u{FFFC}'));
+}
+
+#[gpui::test]
+fn filling_in_the_front_of_an_autolink_builds_it(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "");
+    type_chars(cx, "https://x.dev>");
+    caret_at(&editor, cx, 0, 0);
+    type_text(cx, "<");
+    assert_eq!(source(&editor, cx), "<https://x.dev>");
+    assert_eq!(leaf_text(&editor, cx, 0), "\u{FFFC}");
+    assert_eq!(
+        editor.read_with(cx, |e, _| e.model.caret().expect("a caret").offset),
+        0,
+        "the caret stays where the front was completed"
+    );
+}
+
+#[gpui::test]
+fn typing_a_bare_domain_autolink_makes_a_link(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "");
+    type_chars(cx, "<google.com>");
+    assert_eq!(source(&editor, cx), "[google.com](google.com)");
+    assert_eq!(leaf_text(&editor, cx, 0), "\u{FFFC}");
+}
+
+#[gpui::test]
+fn backspace_expands_a_markdown_link_instead_of_deleting_it(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "see [docs](https://x.dev) tail");
+    assert_eq!(
+        leaf_text(&editor, cx, 0),
+        format!("see {} tail", '\u{FFFC}')
+    );
+    caret_at(&editor, cx, 0, 7);
+    keys(cx, "backspace");
+    assert_eq!(leaf_text(&editor, cx, 0), "see [docs](https://x.dev) tail");
+    assert_eq!(source(&editor, cx), "see [docs](https://x.dev) tail");
+}
+
+#[gpui::test]
+fn delete_expands_a_markdown_link_instead_of_deleting_it(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "see [docs](https://x.dev) tail");
+    caret_at(&editor, cx, 0, 4);
+    keys(cx, "delete");
+    assert_eq!(leaf_text(&editor, cx, 0), "see [docs](https://x.dev) tail");
+    assert_eq!(source(&editor, cx), "see [docs](https://x.dev) tail");
+}
+
+#[gpui::test]
+fn a_click_on_a_wikilink_emits_its_written_target(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "a [[plan]] b");
+    let log = event_log(&editor, cx);
+    let on = editor.read_with(cx, |e, _| {
+        let atom = {
+            let id = e.model.document().leaves().next().expect("a leaf").id();
+            let inline = e.model.doc.inline(id).expect("inline text");
+            inline
+                .pieces()
+                .find(|(_, _, atom)| {
+                    matches!(atom, Some(crate::inline::InlineAtom::Custom(node)) if node.name() == crate::WIKILINK_NAME)
+                })
+                .expect("a wiki link atom")
+                .0
+                .clone()
+        };
+        let frame = e.frame.borrow();
+        let leaf = &frame.leaves[0];
+        (1..300)
+            .map(|dx| {
+                leaf.bounds().origin
+                    + gpui::point(px(dx as f32), leaf.line_height() / 2.)
+            })
+            .find(|at| atom.contains(&leaf.offset_at(*at)))
+            .expect("a point on the link")
+    });
+    cx.simulate_click(on, Modifiers::none());
+    let clicked: Vec<_> = log
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            crate::BlockEditorEvent::WikilinkClicked { target } => Some(target.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clicked, vec![gpui::SharedString::from("plan")]);
+}
+
+#[gpui::test]
 fn d14_click_task_checkbox_toggles_in_one_undo_step(cx: &mut TestAppContext) {
     let (editor, cx) = open(cx, "- [ ] a\n- [x] b");
     let p = first_line_point(&editor, cx, 0, px(-10.));
@@ -1867,6 +2019,23 @@ fn d14_click_task_checkbox_toggles_in_one_undo_step(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn an_autolink_follows_on_click(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "go <https://x.dev> tail");
+    let log = event_log(&editor, cx);
+    let on = first_line_point(&editor, cx, 0, px(30.));
+    cx.simulate_click(on, Modifiers::none());
+    let clicked: Vec<_> = log
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            crate::BlockEditorEvent::LinkClicked { url } => Some(url.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(clicked, vec![gpui::SharedString::from("https://x.dev")]);
+}
+
+#[gpui::test]
 fn d14_hover_and_secondary_click_on_link(cx: &mut TestAppContext) {
     let (editor, cx) = open(cx, "[docs](https://x.dev) tail");
     let log = event_log(&editor, cx);
@@ -1879,7 +2048,7 @@ fn d14_hover_and_secondary_click_on_link(cx: &mut TestAppContext) {
     let off = first_line_point(&editor, cx, 0, px(500.));
     cx.simulate_mouse_move(off, None, Modifiers::none());
     assert_eq!(editor.read_with(cx, |e, _| e.hovered_link().cloned()), None);
-    // A plain click edits; Cmd/Ctrl+click emits LinkClicked, no edit.
+    // Either click emits LinkClicked and leaves the selection alone.
     let before = editor.read_with(cx, |e, _| e.model.selection.clone());
     cx.simulate_click(on, secondary_modifier());
     let clicked: Vec<_> = log
@@ -1901,7 +2070,7 @@ fn d14_hover_and_secondary_click_on_link(cx: &mut TestAppContext) {
             .iter()
             .filter(|e| matches!(e, crate::BlockEditorEvent::LinkClicked { .. }))
             .count(),
-        1
+        2
     );
 }
 
@@ -2187,11 +2356,9 @@ fn d16_checkbox_click_keeps_caret_and_shows_hand(cx: &mut TestAppContext) {
         editor.read_with(cx, |e, _| e.model.selection.clone()),
         before
     );
-    // Text over a link: I-beam, hand only with Cmd/Ctrl held.
+    // Text over a link: a hand, because a click follows it.
     let l = first_line_point(&editor, cx, 2, px(2.));
     cx.simulate_mouse_move(l, None, Modifiers::none());
-    assert!(!editor.read_with(cx, |e, _| e.pointer_hand));
-    cx.simulate_mouse_move(l, None, secondary_modifier());
     assert!(editor.read_with(cx, |e, _| e.pointer_hand));
 }
 
@@ -2830,9 +2997,9 @@ fn d17_partial_selections_have_balanced_markers(cx: &mut TestAppContext) {
     assert_eq!(clip, "*alic t*");
     let (clip, _) = copy_paste(cx, "x ~~struck out~~ y", (0, 4), (0, 9));
     assert_eq!(clip, "~~ruck~~ ");
-    let (clip, src) = copy_paste(cx, "go [the docs](https://x.dev) ok", (0, 7), (0, 9));
-    assert_eq!(clip, "[do](https://x.dev)");
-    assert!(src.ends_with("\n\nT[do](https://x.dev)"), "{src:?}");
+    let (clip, src) = copy_paste(cx, "go [the docs](https://x.dev) ok", (0, 3), (0, 6));
+    assert_eq!(clip, "[the docs](https://x.dev)");
+    assert!(src.ends_with("\n\nT[the docs](https://x.dev)"), "{src:?}");
     // Nested bold-italic cut in the middle.
     let (clip, _) = copy_paste(cx, "***both marks***", (0, 1), (0, 6));
     assert!(
@@ -2962,8 +3129,8 @@ fn d18_nested_lists_and_selections_starting_mid_list(cx: &mut TestAppContext) {
     let (clip, src) = copy_blocks_paste(cx, doc, (0, 0), (3, 1));
     assert_eq!(clip, doc);
     // The empty paragraph the paste replaced sat between two lists, which
-    // then join into one.
-    assert_eq!(src, format!("{doc}\n{doc}"));
+    // then join into one. The trailing newline is the exterior footer.
+    assert_eq!(src.trim_end(), format!("{doc}\n{doc}"));
     // Starting inside the nested list: "a" was not selected, so the nested
     // items are lifted out rather than copied as an empty item.
     let (clip, _) = copy_blocks_paste(cx, doc, (1, 0), (3, 1));
@@ -3100,10 +3267,10 @@ fn d17_own_copy_of_special_characters_pastes_literally_and_undoes_once(cx: &mut 
     });
     assert_eq!(leaf_text, "T2*3*4 and snake_case # [x]");
     keys(cx, "M-z");
-    // An intraword underscore needs no escape, so it is written without one.
+    // Undo restores the loaded source, including its original escapes.
     assert_eq!(
         source(&editor, cx),
-        "2\\*3\\*4 and snake_case # \\[x\\]\n\nT"
+        "2\\*3\\*4 and snake\\_case # \\[x\\]\n\nT"
     );
 }
 
@@ -4469,4 +4636,93 @@ fn closing_first_rules_leave_literal_punctuation(cx: &mut TestAppContext) {
     caret_at(&editor, cx, 0, 2);
     type_chars(cx, "*");
     assert_eq!(source(&editor, cx), "`a *b*`", "inside inline code");
+}
+
+#[gpui::test]
+fn rendered_lines_are_what_the_frame_paints(cx: &mut TestAppContext) {
+    let source = "# Title\n\nfirst paragraph\n\n| a | b |\n| --- | --- |\n| c | d |\n";
+    let (editor, cx) = open(cx, source);
+    let lines = editor.read_with(cx, |editor, _| editor.rendered_lines());
+    let texts: Vec<String> = lines
+        .iter()
+        .map(|line| source[line.source()].to_owned())
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["Title", "first paragraph", "a", "b", "c", "d"],
+        "a heading, a paragraph, and one line per table cell"
+    );
+    for line in &lines {
+        assert_eq!(
+            line.source().end - line.source().start,
+            line.native().end - line.native().start
+        );
+    }
+}
+
+#[gpui::test]
+fn a_wrapped_paragraph_is_one_line_per_painted_row(cx: &mut TestAppContext) {
+    let source = format!("# T\n\n{}\n", "alpha ".repeat(160));
+    let (editor, cx) = open(cx, &source);
+    let lines = editor.read_with(cx, |editor, _| editor.rendered_lines());
+    let paragraph: Vec<&crate::RenderedLine> = lines
+        .iter()
+        .filter(|line| source[line.source()].starts_with("alpha"))
+        .collect();
+    assert!(
+        paragraph.len() > 1,
+        "the paragraph wraps into several painted rows"
+    );
+    for (before, after) in paragraph.iter().zip(paragraph.iter().skip(1)) {
+        assert_eq!(
+            before.native().end,
+            after.native().start,
+            "rows tile the leaf"
+        );
+    }
+}
+
+#[gpui::test]
+fn split_line_opens_a_block_with_the_caret_in_it(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "alpha");
+    caret_at(&editor, cx, 0, 5);
+    let changed = editor.update(cx, |editor, cx| editor.split_line(cx));
+    assert!(changed, "the split changed the document");
+    assert!(
+        source(&editor, cx).starts_with("alpha\n\n"),
+        "the split opens a second block: {:?}",
+        source(&editor, cx)
+    );
+    assert!(
+        editor.read_with(cx, |editor, _| editor.model().caret().is_some()),
+        "the caret stays in a real block"
+    );
+}
+
+#[gpui::test]
+fn a_typed_wikilink_becomes_an_atom_when_closed(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "");
+    type_chars(cx, "see [[plan]]");
+    assert_eq!(source(&editor, cx), "see [[plan]]");
+    assert_eq!(leaf_text(&editor, cx, 0), format!("see {}", '\u{FFFC}'));
+    type_text(cx, " tail");
+    assert_eq!(source(&editor, cx), "see [[plan]] tail");
+}
+
+#[gpui::test]
+fn backspace_expands_a_wikilink_atom_instead_of_deleting_it(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "[[plan]] tail");
+    caret_at(&editor, cx, 0, 3);
+    keys(cx, "backspace");
+    assert_eq!(leaf_text(&editor, cx, 0), "[[plan]] tail");
+    assert_eq!(source(&editor, cx), "[[plan]] tail");
+}
+
+#[gpui::test]
+fn delete_expands_a_wikilink_atom_instead_of_deleting_it(cx: &mut TestAppContext) {
+    let (editor, cx) = open(cx, "[[plan]] tail");
+    caret_at(&editor, cx, 0, 0);
+    keys(cx, "delete");
+    assert_eq!(leaf_text(&editor, cx, 0), "[[plan]] tail");
+    assert_eq!(source(&editor, cx), "[[plan]] tail");
 }
